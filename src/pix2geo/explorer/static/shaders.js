@@ -205,6 +205,7 @@ uniform vec4 uK;
 uniform float uSkew;
 uniform float uDist[8];
 uniform int uHasDist;
+uniform float uFoldR2;
 uniform vec2 uSize;
 uniform vec3 uUp;
 uniform float uSinDip;
@@ -236,6 +237,8 @@ vec2 distortJ(vec2 p, out vec3 J) {
   );
 }
 
+// Undo the distortion. 'ok' is false outside the valid area of the lens model,
+// which ends at the squared radius uFoldR2. See foldR2 in camera.js.
 vec2 undistort(vec2 pd, out bool ok) {
   vec2 p = pd;
   vec3 J;
@@ -245,7 +248,8 @@ vec2 undistort(vec2 pd, out bool ok) {
     det = abs(det) < 1e-12 ? 1e-12 : det;
     p -= vec2(J.z * e.x - J.y * e.y, J.x * e.y - J.y * e.x) / det;
   }
-  ok = length(distortJ(p, J) - pd) < 1e-4;
+  float err = length(distortJ(p, J) - pd);
+  ok = err < 1e-4 && dot(p, p) < uFoldR2 && J.x * J.z - J.y * J.y > 0.0;
   return p;
 }
 

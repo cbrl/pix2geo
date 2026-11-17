@@ -10,7 +10,7 @@
 import * as THREE from 'three';
 
 import { REMAP_FRAG, REMAP_VERT } from './shaders.js';
-import { boxProjection, directionToPixel, hasDistortion, normalizedBox } from './camera.js';
+import { boxProjection, directionToPixel, foldR2, hasDistortion, normalizedBox } from './camera.js';
 import { clamp } from './util.js';
 
 const V3 = (a) => new THREE.Vector3(a[0], a[1], a[2]);
@@ -55,6 +55,7 @@ export class PovView {
         uSkew: { value: 0 },
         uDist: { value: new Array(8).fill(0) },
         uHasDist: { value: 0 },
+        uFoldR2: { value: 0 },
         uSize: { value: new THREE.Vector2(1, 1) },
         uUp: { value: new THREE.Vector3(0, -1, 0) },
         uSinDip: { value: 0 },
@@ -236,6 +237,7 @@ export class PovView {
       u.uSkew.value = cam.skew;
       u.uDist.value = cam.dist;
       u.uHasDist.value = hasDistortion(cam) ? 1 : 0;
+      u.uFoldR2.value = Math.min(foldR2(cam), 1e30);  // a finite float32
     }
     if (ready) {
       // The local up direction in the camera frame splits the sky from the ground.

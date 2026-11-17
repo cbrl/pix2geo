@@ -22,10 +22,11 @@ from typing import Any
 import numpy as np
 
 from ._geodesy import ecef_to_geodetic, geodetic_to_ecef, ray_ellipsoid_intersection
-from ._typing import ArrayLike, BoolArray, FloatArray
+from ._typing import ArrayLike, BoolArray, FloatArray, StatusArray
 from .backends import Backend, get_backend
 from .camera import CameraIntrinsics
 from .pose import CameraPose
+from .status import RayStatus
 from .terrain import Terrain
 
 __all__ = ["GeoResult", "Geolocator", "pixel_to_geo"]
@@ -62,9 +63,10 @@ class GeoResult:
         ECEF position in meters, shape ``(..., 3)``.
     range:
         Slant range from the camera in meters.
-    hit:
-        True where the ray hit the terrain model. False where the ray missed
-        or where the fallback surface gave the point.
+    status:
+        The :class:`~pix2geo.status.RayStatus` of each ray, as uint8: a hit, or
+        the reason why the ray has no terrain point. A ray that gets its point
+        from the fallback surface keeps the reason why it missed the terrain.
     alt_msl:
         Orthometric height (above the geoid of the terrain), or ``None``
         when the terrain has no geoid model.
@@ -75,8 +77,13 @@ class GeoResult:
     alt: FloatArray
     ecef: FloatArray
     range: FloatArray
-    hit: BoolArray
+    status: StatusArray
     alt_msl: FloatArray | None = None
+
+    @property
+    def hit(self) -> BoolArray:
+        """True where the ray hit the terrain model (``status`` is ``HIT``)."""
+        return np.asarray(self.status == RayStatus.HIT)
 
     def as_array(self) -> FloatArray:
         """``(..., 3)`` array of ``(lat, lon, alt)``."""
@@ -90,7 +97,7 @@ class GeoResult:
             alt=self.alt[idx],
             ecef=self.ecef[idx],
             range=self.range[idx],
-            hit=self.hit[idx],
+            status=self.status[idx],
             alt_msl=None if self.alt_msl is None else self.alt_msl[idx],
         )
 
@@ -231,6 +238,8 @@ class Geolocator:
         ``visible`` is True for points in front of the camera and inside the
         image. With ``check_occlusion=True``, ``visible`` is also False when
         the terrain blocks the line of sight by more than ``tolerance`` meters.
+        A line of sight that goes below the surface in a hole or beyond the DEM
+        edge is blocked too.
         """
         # The line of sight from the camera to each point, in the camera frame.
         cam = self.camera_position_ecef(pose)
@@ -239,15 +248,18 @@ class Geolocator:
         u, v = camera.ray_to_pixel(vec_cam)
         visible = (vec_cam[..., 2] > 0) & camera.contains(u, v)
 
-        # Cast a ray only to the points in view. A terrain hit before the
-        # point blocks it. The flat array is a view of `blocked`.
+        # Cast a ray only to the points in view. A ray that stops before the
+        # point blocks it, also when it has no hit but is below the surface. A
+        # ray that does not stop gives NaN, which compares False. The flat array
+        # is a view of `blocked`.
         if check_occlusion and np.any(visible):
             idx = np.flatnonzero(visible)
             vec_in = vec.reshape(-1, 3)[idx]
-            first = self.rays_to_geo(cam, vec_in)
+            dist = np.linalg.norm(vec_in, axis=-1)
+            t_stop = self._trace(cam.reshape(1, 3), vec_in / dist[:, None])[0]
             blocked = np.zeros(np.shape(visible), dtype=bool)
             flat = blocked.reshape(-1)
-            flat[idx] = first.hit & (first.range < np.linalg.norm(vec_in, axis=-1) - tolerance)
+            flat[idx] = t_stop < dist - tolerance
             visible = visible & ~blocked
 
         return u, v, visible
@@ -265,9 +277,12 @@ class Geolocator:
 
         ``d`` has unit rows. ``o`` has one row for each ray, or one row for all.
         """
-        # The kernel gives the ray parameter and the geodetic coordinates of each hit.
-        t_hit, lat, lon, alt = self._trace(o, d)
-        hit = np.isfinite(t_hit)
+        # The kernel gives the ray parameter where each ray stops, the geodetic
+        # coordinates of each hit, and the status. Only a hit has a range.
+        t_hit, lat, lon, alt, state = self._trace(o, d)
+        status = state.astype(np.uint8)
+        hit = status == RayStatus.HIT
+        t_hit[~hit] = np.nan
 
         # Rays that miss the terrain can hit the fallback ellipsoid. A hit
         # behind the camera (t <= 0) does not count.
@@ -288,12 +303,12 @@ class Geolocator:
             alt=alt.reshape(shape),
             ecef=points.reshape((*shape, 3)),
             range=t_hit.reshape(shape),
-            hit=hit.reshape(shape),
+            status=status.reshape(shape),
             alt_msl=None if alt_msl is None else alt_msl.reshape(shape),
         )
 
     def _trace(self, o: FloatArray, d: FloatArray) -> FloatArray:
-        """The ``(4, n)`` hits of the backend: ``t``, latitude, longitude and height."""
+        """The ``(5, n)`` output of :meth:`~pix2geo.backends.Backend.trace_rays`."""
         # Batches limit the memory of each backend call. An empty batch also
         # makes one call, so the result always comes from the backend.
         batches = [

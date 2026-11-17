@@ -1046,7 +1046,8 @@ $('#pickHead').addEventListener('click', async (e) => {
 
 function applyProfile(res, ms, req) {
   if (req.pick !== S.selected) return;
-  chart.set(res);
+  // A pixel outside the lens area has no ray, so it has no profile.
+  chart.set(res.ray.some((h) => h != null) ? res : null);
   const note = profileNote(res);
   $('#profileNote').textContent = note;
   $('#profileNote').hidden = !note;

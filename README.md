@@ -48,10 +48,24 @@ batch shape:
 | `alt_msl` | Height above the geoid (m), when the terrain has a geoid. |
 | `ecef` | ECEF position (m), shape `(..., 3)`. |
 | `range` | Slant range from the camera (m). |
-| `hit` | True when the ray hit the DEM. |
+| `status` | What happened to the ray. |
+| `hit` | True when the ray hit the DEM (`status == RayStatus.HIT`). |
 
 Rays that miss the DEM result in a NaN value. With `fallback_height=h`, they hit the ellipsoid
-grown by `h` meters instead, and `hit` stays False.
+grown by `h` meters instead. Then `hit` stays False, and `status` keeps the reason for the miss.
+
+| `RayStatus` | Meaning |
+|---|---|
+| `HIT` | The ray met the terrain surface from above. |
+| `SKY` | The ray went above the highest terrain of the DEM. |
+| `OUTSIDE` | The ray ended outside the DEM, or it came into the DEM below the surface. |
+| `HOLE` | The ray went below the surface in an area without data. |
+| `UNDERGROUND` | The camera is below the terrain surface. |
+| `MAX_RANGE` | The ray reached `max_range` above the DEM, before it hit anything. |
+| `INVALID` | The pixel has no ray, because it is outside the valid area of the lens model. |
+
+A ray that goes below the surface in a hole or beyond the DEM edge crossed the true terrain at an
+unknown place. The library counts this as a miss.
 
 ## Conventions
 
@@ -123,7 +137,14 @@ Terrain.from_file(WarpedVRT(src, crs="EPSG:4326"))                 # an open ras
 ```
 
 The surface is the bilinear interpolation of the elevation posts at the pixel centers. Cells with a
-nodata post are treated as holes, and rays go through them. Use `fill_nodata` to close holes.
+nodata post are treated as holes. These can be filled using `fill_nodata`. A ray can go over a hole,
+but a ray that is below the surface at the far side of the hole stops with the status `HOLE`.
+
+### Mosaics
+
+`from_files` copies tiles without a change when their posts line up. A mosaic of tiles with
+different spacings uses the finest one, and uses bilinear interpolation for the other tiles. The
+tiles must be north-up and have the same CRS. Open other tiles as a `WarpedVRT` first.
 
 ### Nodata
 
@@ -150,7 +171,8 @@ that dataset, so the loader does not close it.
   and then to grid coordinates `(column, row, height)`.
    - A WGS84 geographic raster (DTED, SRTM, Copernicus) maps with its exact affine transform.
    - A projected raster (UTM and others) maps through a lon/lat lookup table that pyproj fills. The
-     table spacing is about 4 raster pixels.
+     table spacing is about 4 raster pixels. A raster at a pole uses a table in the plane of the
+     pole, because longitude has no value there.
 4. For each grid-space segment, the kernel walks a max quadtree (i.e. maximum mipmap) of the DEM,
   depth-first and near-to-far:
    - A slab test clips the segment to the node footprint.
@@ -159,11 +181,12 @@ that dataset, so the loader does not close it.
    - At a leaf cell, the kernel solves the exact segment / bilinear-patch intersection. This is a
      quadratic equation in the segment parameter.
    - The near-to-far order makes the first leaf hit the nearest hit, so the ray stops there.
+   - A ray that is already below the surface when it enters a cell also stops, without a hit. It
+     came from a hole, from outside the DEM, or from a camera below the terrain.
 5. The kernel maps the hit back onto the exact ECEF ray, and it converts the hit point to latitude,
   longitude and height.
 
-Steps 2 to 5 run in the kernel, one thread per ray. The host only makes the rays (step 1) and
-collects the results.
+Steps 2 to 5 run in the kernel, one thread per ray.
 
 ## Backends
 
@@ -233,8 +256,7 @@ pix2geo --dem n40_w106_1arc_v3.tif --geoid egm96 --radius 30 \
 	--json
 ```
 
-`--radius` reads only the DEM within that many kilometers of the camera. Run `pix2geo --help` to
-see all the options.
+Run `pix2geo --help` to see all the options.
 
 ## Interactive explorer
 

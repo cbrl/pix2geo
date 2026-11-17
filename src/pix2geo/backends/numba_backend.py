@@ -18,7 +18,9 @@ from ._kernel import Decorator, build_kernels, run_cpu_kernel
 if TYPE_CHECKING:
     from ..terrain import Terrain
 
-
+# Numba checks only the date and the size of _kernel.py before it uses the
+# cache. Delete the .nbi and .nbc files when making outside changes that affect
+# the kernel.
 kernels = build_kernels(
     cast(Decorator, numba.njit(cache=True, nogil=True)),
     cast(Decorator, numba.njit(cache=True, nogil=True, parallel=True)),

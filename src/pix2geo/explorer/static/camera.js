@@ -26,27 +26,84 @@ function distortJ(cam, x, y) {
   };
 }
 
-export function distort(cam, x, y) {
-  const d = distortJ(cam, x, y);
-  return [d.xd, d.yd];
+// Polynomials are lists of coefficients, from the constant term up.
+const polyAt = (c, s) => c.reduceRight((sum, k) => sum * s + k, 0);
+const polySlope = (c) => c.slice(1).map((k, i) => (i + 1) * k);
+const polyAdd = (a, b) => Array.from({ length: Math.max(a.length, b.length) }, (_, i) => (a[i] ?? 0) + (b[i] ?? 0));
+
+function polyMul(a, b) {
+  const out = new Array(a.length + b.length - 1).fill(0);
+  a.forEach((p, i) => b.forEach((q, j) => { out[i + j] += p * q; }));
+  return out;
 }
 
-// Invert the distortion with Newton steps. No convergence gives NaN.
+// The positive roots where a polynomial changes its sign, in increasing order.
+function positiveRoots(c) {
+  const n = c.findLastIndex((k) => k !== 0);
+  if (n < 1) return [];
+
+  // The polynomial is monotonic between two roots of its derivative, so each
+  // interval has at most one root. No root is larger than the last bound.
+  const last = 1 + Math.max(...c.slice(0, n).map((k) => Math.abs(k / c[n])));
+  const bounds = [0, ...positiveRoots(polySlope(c.slice(0, n + 1))), last];
+  const roots = [];
+  for (let i = 0; i + 1 < bounds.length; i++) {
+    let a = bounds[i];
+    let b = bounds[i + 1];
+    const sign = Math.sign(polyAt(c, a));
+    if (sign * polyAt(c, b) >= 0) continue;
+    for (let mid = (a + b) / 2; mid > a && mid < b; mid = (a + b) / 2) {
+      if (sign * polyAt(c, mid) > 0) a = mid;
+      else b = mid;
+    }
+    roots.push(b);
+  }
+  return roots;
+}
+
+// The squared undistorted radius where the radial distortion folds back, as
+// _fold_r2 of pix2geo.camera. The model is not valid past it, and puts points
+// far outside the view back into the image. Infinity when there is no fold.
+const folds = new WeakMap();
+export function foldR2(cam) {
+  if (!folds.has(cam.dist)) {
+    const [k1, k2, , , k3, k4, k5, k6] = cam.dist;
+    const num = [1, k1, k2, k3];
+    const den = [1, k4, k5, k6];
+    const wronskian = polyAdd(polyMul(polySlope(num), den), polyMul(num, polySlope(den)).map((k) => -k));
+    const slope = polyAdd(polyMul(num, den), polyMul([0, 2], wronskian));
+    folds.set(cam.dist, Math.min(...positiveRoots(slope), ...positiveRoots(den)));
+  }
+  return folds.get(cam.dist);
+}
+
+// True where the lens model is valid. `d` is the result of distortJ at (x, y).
+const inLens = (cam, x, y, d) => x * x + y * y < foldR2(cam) && d.j11 * d.j22 - d.j12 * d.j12 > 0;
+
+// Points outside the valid area of the lens model give NaN.
+export function distort(cam, x, y) {
+  const d = distortJ(cam, x, y);
+  return inLens(cam, x, y, d) ? [d.xd, d.yd] : [NaN, NaN];
+}
+
+// Invert the distortion with the same Newton steps as pix2geo.camera, so the page
+// and the server agree on each pixel. Points with no inverse in the valid area of
+// the lens model give NaN.
 export function undistort(cam, xd, yd) {
   let x = xd;
   let y = yd;
-  for (let i = 0; i < 25; i++) {
+  for (let i = 0; ; i++) {
     const d = distortJ(cam, x, y);
     const ex = d.xd - xd;
     const ey = d.yd - yd;
-    if (Math.abs(ex) + Math.abs(ey) < 1e-13) return [x, y];
+    if (Math.abs(ex) + Math.abs(ey) < 1e-13 || i === 20) {
+      return inLens(cam, x, y, d) && Math.hypot(ex, ey) < 1e-9 ? [x, y] : [NaN, NaN];
+    }
     let det = d.j11 * d.j22 - d.j12 * d.j12;
     if (Math.abs(det) < 1e-12) det = 1e-12;
     x -= (d.j22 * ex - d.j12 * ey) / det;
     y -= (d.j11 * ey - d.j12 * ex) / det;
   }
-  const [fx, fy] = distort(cam, x, y);
-  return Math.hypot(fx - xd, fy - yd) < 1e-9 ? [x, y] : [NaN, NaN];
 }
 
 // Pixel to undistorted normalized image coordinates.
@@ -62,23 +119,49 @@ export function normalizedToPixel(cam, x, y) {
   return [cam.fx * xd + cam.skew * yd + cam.cx, cam.fy * yd + cam.cy];
 }
 
+// A pixel [u, v] and its normalized coordinates [x, y], as [u, v, x, y]. A pixel
+// outside the lens area moves toward the principal point, to the edge of the area.
+export function clampToLens(cam, u, v) {
+  const n = pixelToNormalized(cam, u, v);
+  if (Number.isFinite(n[0])) return [u, v, ...n];
+
+  let inside = [cam.cx, cam.cy, 0, 0];
+  let a = 0;
+  let b = 1;
+  for (let i = 0; i < 20; i++) {
+    const t = (a + b) / 2;
+    const pu = cam.cx + t * (u - cam.cx);
+    const pv = cam.cy + t * (v - cam.cy);
+    const p = pixelToNormalized(cam, pu, pv);
+    if (Number.isFinite(p[0])) {
+      a = t;
+      inside = [pu, pv, ...p];
+    } else {
+      b = t;
+    }
+  }
+  return inside;
+}
+
 // A direction in the scene frame to a pixel. `axes` holds the camera x, y and
-// z axes in the scene frame. Null for a direction behind the camera.
+// z axes in the scene frame. Null for a direction behind the camera or outside
+// the lens area.
 export function directionToPixel(cam, axes, d) {
   const dot = (a) => a[0] * d[0] + a[1] * d[1] + a[2] * d[2];
   const z = dot(axes[2]);
   if (z <= 1e-9) return null;
-  return normalizedToPixel(cam, dot(axes[0]) / z, dot(axes[1]) / z);
+  const px = normalizedToPixel(cam, dot(axes[0]) / z, dot(axes[1]) / z);
+  return Number.isFinite(px[0]) ? px : null;
 }
 
 // The box of normalized coordinates that holds a rectangle of pixel edges
 // [u0, u1] x [v0, v1], with a small margin. Distortion bends the edges, so
-// the box comes from points along all four edges.
-export function normalizedBox(cam, u0, v0, u1, v1, n = 16) {
+// the box comes from points along all four edges. Where the lens area ends
+// inside the rectangle, its edge takes the place of the rectangle edge.
+export function normalizedBox(cam, u0, v0, u1, v1, n = 32) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   const add = (u, v) => {
-    const [x, y] = pixelToNormalized(cam, u, v);
-    if (!Number.isFinite(x)) return;
+    const [, , x, y] = clampToLens(cam, u, v);
     x0 = Math.min(x0, x); x1 = Math.max(x1, x);
     y0 = Math.min(y0, y); y1 = Math.max(y1, y);
   };

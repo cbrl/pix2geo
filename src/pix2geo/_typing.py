@@ -28,6 +28,7 @@ __all__ = [
     "PyramidData",
     "RasterSource",
     "RayLimits",
+    "StatusArray",
 ]
 
 #: A file path.
@@ -51,6 +52,9 @@ IntArray = NDArray[np.int64]
 
 #: A boolean array.
 BoolArray = NDArray[np.bool_]
+
+#: :class:`~pix2geo.status.RayStatus` values.
+StatusArray = NDArray[np.uint8]
 
 # ---- Kernel arrays ----------------------------------------------------------
 

@@ -252,7 +252,8 @@ class Session:
         rays, and ``edge_points`` the number of border rays on each image
         edge. With ``detail``, each pick also gets its ground sample
         distance, its angles and its UTM position, and the response has the
-        same values for the image center.
+        same values for the image center. A pixel outside the valid area of
+        the lens model has no ray, so its ray end and direction are None.
         """
         camera, pose, fallback = self._view(req)
         picks = _pixels(req.get("pixels"))
@@ -307,12 +308,12 @@ class Session:
             "miss_length": miss_length,
             "grid": {
                 "pixels": _nums(grid, 2),
-                "ends": _nums(ends[parts[1] : parts[2]], 3),
+                "ends": _points(ends[parts[1] : parts[2]], 3),
                 "status": status[parts[1] : parts[2]].tolist(),
             },
             "border": {
-                "ends": _nums(ends[parts[2] :], 3),
-                "dirs": _nums(dirs[parts[2] :], 7),
+                "ends": _points(ends[parts[2] :], 3),
+                "dirs": _points(dirs[parts[2] :], 7),
                 "status": status[parts[2] :].tolist(),
                 "corners": [int(c) for c in corners],
                 "lonlat": _nums(np.stack([border_res.lon, border_res.lat], axis=-1), 9),
@@ -321,6 +322,7 @@ class Session:
         }
 
         # The picks, then the image center.
+        probe_ends = _points(ends[:n_probe], 3)
         rows = [
             {
                 "id": ids[k] if k < len(ids) else None,
@@ -332,7 +334,7 @@ class Session:
                 "alt": _num(probe_res.alt[k], 3),
                 "alt_msl": None if probe_res.alt_msl is None else _num(probe_res.alt_msl[k], 3),
                 "range": _num(probe_res.range[k], 3),
-                "end": _nums(ends[k], 3),
+                "end": probe_ends[k],
                 "ecef": _nums(probe_res.ecef[k], 3),
             }
             for k in range(n_probe)
@@ -375,7 +377,7 @@ class Session:
             "alt": alt,
             "alt_msl": None if hit.alt_msl is None else _num(hit.alt_msl, 3),
             "enu": _nums(self.to_enu(hit.ecef), 3),
-            "pixel": None if depth <= 0 else [float(u), float(v)],
+            "pixel": [float(u), float(v)] if math.isfinite(u) and math.isfinite(v) else None,
             "in_front": depth > 0,
             "in_image": bool(in_view),
             "visible": bool(visible),
@@ -957,6 +959,11 @@ def _nums(values: ArrayLike, digits: int | None = None) -> Any:
     out[~np.isfinite(a)] = None
 
     return out.tolist()
+
+
+def _points(values: FloatArray, digits: int) -> list[list[float] | None]:
+    """Points ``(n, 3)`` as lists for JSON, with None for a point that is not finite."""
+    return [p if None not in p else None for p in _nums(values, digits)]
 
 
 def _num(value: Any, digits: int | None = None) -> float | None:

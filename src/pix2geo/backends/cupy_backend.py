@@ -38,7 +38,16 @@ import numpy as np
 from cupyx import jit
 
 from .._typing import FloatArray, RayLimits
-from ._kernel import _F, N_LIMITS, N_PARAMS, Decorator, KernelMath, build_kernels, stack_size
+from ._kernel import (
+    _F,
+    N_LIMITS,
+    N_OUT,
+    N_PARAMS,
+    Decorator,
+    KernelMath,
+    build_kernels,
+    stack_size,
+)
 
 if TYPE_CHECKING:
     from ..terrain import Terrain
@@ -51,6 +60,8 @@ CUPY_MATH = cast(
     SimpleNamespace(
         nan=np.float64(math.nan),
         sqrt=cp.sqrt,
+        sin=cp.sin,
+        cos=cp.cos,
         atan2=cp.arctan2,
         degrees=cp.degrees,
         isfinite=cp.isfinite,
@@ -71,7 +82,7 @@ def _quiet_jit() -> Generator[None]:
 
     Each ``rawkernel()`` call warns that ``cupyx.jit`` is experimental. The
     compiler warns about each decorator whose source text does not contain
-    "rawkernel", such as the ``@jit`` of the shared kernel.
+    "rawkernel", such as ``@_global_function``.
     """
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", "cupyx.jit.rawkernel is experimental", FutureWarning)
@@ -144,7 +155,7 @@ def _launch(
     dirs: FloatArray,
     limits: RayLimits,
 ) -> cp.ndarray:
-    """Run the kernel on the device terrain arrays ``dev`` and return the ``(4, n)`` hits."""
+    """Run the kernel on the device terrain arrays ``dev`` and return its ``(N_OUT, n)`` output."""
     n = len(dirs)
 
     # One thread for each ray, up to the resident threads of the device. More
@@ -153,7 +164,7 @@ def _launch(
     blocks = max(1, min(-(-n // BLOCK), resident // BLOCK))
 
     # The first call with new argument types compiles the kernel.
-    out = cp.empty((4, n), dtype=cp.float64)
+    out = cp.empty((N_OUT, n), dtype=cp.float64)
     with _quiet_jit():
         trace_rays_kernel(
             (blocks,),
@@ -222,7 +233,7 @@ def trace_rays(
 ) -> FloatArray:
     """Run the kernel. See :meth:`pix2geo.backends.Backend.trace_rays`."""
     if len(dirs) == 0:
-        return np.empty((4, 0))
+        return np.empty((N_OUT, 0))
 
     dev = _device_terrain(terrain)
     out = _launch(dev, terrain.pyramid.num_levels, orig, dirs, limits)

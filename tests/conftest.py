@@ -94,7 +94,18 @@ def pytest_generate_tests(metafunc):
         metafunc.parametrize("backend_name", available_backends())
 
 
-def write_geotiff(path, heights, transform, crs="EPSG:4326", nodata=None):
+def polar_terrain(n, spacing=100.0, center=(0.0, 0.0), crs="EPSG:3413"):
+    """A smooth synthetic n x n DEM in a polar CRS. The pole is at (0, 0) of the CRS."""
+    yy, xx = np.mgrid[0:n, 0:n].astype(float)
+    h = (300 + 40 * np.sin(xx / 9) * np.cos(yy / 13)).astype(np.float32)
+    half = n * spacing / 2
+    transform = Affine(spacing, 0.0, center[0] - half, 0.0, -spacing, center[1] + half)
+    return Terrain.from_array(h, transform, crs)
+
+
+def write_geotiff(
+    path, heights, transform, crs="EPSG:4326", nodata=None, scale=None, offset=None
+):
     import rasterio
 
     with rasterio.open(
@@ -110,4 +121,6 @@ def write_geotiff(path, heights, transform, crs="EPSG:4326", nodata=None):
         nodata=nodata,
     ) as ds:
         ds.write(heights, 1)
+        if scale is not None:
+            ds.scales, ds.offsets = (scale,), (offset,)
     return path

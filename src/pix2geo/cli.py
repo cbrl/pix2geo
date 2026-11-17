@@ -23,13 +23,14 @@ from .backends import BackendChoice
 from .camera import CameraIntrinsics
 from .geolocator import Geolocator, GeoResult
 from .pose import AltRef, CameraPose
+from .status import RayStatus
 from .terrain import Terrain
 
 #: Approximate length of one degree of latitude in kilometers.
 _KM_PER_DEG_LAT = 111.0
 
-#: One output row: pixel, position, range and hit flag. NaN becomes None.
-Row = dict[str, Union[float, bool, None]]
+#: One output row: pixel, position, range, hit flag and status. NaN becomes None.
+Row = dict[str, Union[float, bool, str, None]]
 
 
 def _geoid_arg(s: str) -> float | str:
@@ -187,20 +188,21 @@ def _rows(pixels: FloatArray, result: GeoResult) -> list[Row]:
             "alt_msl": None if result.alt_msl is None else value(result.alt_msl, k),
             "range": value(result.range, k),
             "hit": bool(result.hit[k]),
+            "status": RayStatus(int(result.status[k])).name.lower(),
         }
         for k, (u, v) in enumerate(pixels)
     ]
 
 
 def _print_table(rows: list[Row]) -> None:
-    def fmt(x: float | bool | None, spec: str) -> str:
+    def fmt(x: float | bool | str | None, spec: str) -> str:
         return "nan" if x is None else format(x, spec)
 
-    print(f"{'u':>9} {'v':>9} {'lat':>14} {'lon':>15} {'alt':>10} {'range':>11}  hit")
+    print(f"{'u':>9} {'v':>9} {'lat':>14} {'lon':>15} {'alt':>10} {'range':>11}  status")
     for r in rows:
         print(
             f"{r['u']:9.2f} {r['v']:9.2f} {fmt(r['lat'], '14.8f')} {fmt(r['lon'], '15.8f')} "
-            f"{fmt(r['alt'], '10.2f')} {fmt(r['range'], '11.2f')}  {r['hit']}"
+            f"{fmt(r['alt'], '10.2f')} {fmt(r['range'], '11.2f')}  {r['status']}"
         )
 
 

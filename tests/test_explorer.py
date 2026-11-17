@@ -1,13 +1,17 @@
 import base64
 import http.client
 import json
+import shutil
+import subprocess
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+import pix2geo.explorer
 from conftest import LAT0, LON0, ecef_reference, enu_axes_reference
 from pix2geo import CameraIntrinsics, CameraPose, Geolocator
 from pix2geo.explorer import Session, make_server
@@ -157,6 +161,88 @@ def test_locate_finds_the_pixel(session):
     ground[2] += 3000.0
     res = session.locate(view(origin=ground.tolist(), direction=[0.0, 0.0, -1.0]))
     assert res["hit"] and not res["in_front"] and not res["visible"]
+
+
+def test_locate_outside_the_lens_area(session):
+    # The point is in front of the camera, but the lens model gives it no pixel.
+    lens = CameraIntrinsics.from_fov(640, 480, hfov=80, dist=(-0.3, 0, 0, 0))
+    pick = session.cast(view(pixels=[[320.0, 460.0]]))["picks"][0]
+    side = CameraPose.from_euler(LAT0, LON0, 2500.0, _pose_json(POSE)["yaw"] + 65, -20, 0)
+    req = view(side, origin=np.add(pick["end"], [0, 0, 3000.0]).tolist(), direction=[0, 0, -1.0])
+    res = session.locate({**req, "camera": _camera_json(lens)})
+    json.dumps(res, allow_nan=False)
+    assert res["hit"] and res["in_front"] and not res["visible"]
+    assert res["pixel"] is None
+
+
+# Runs functions of the page's camera.js. The input is a list of cameras with pixels
+# and normalized points. JSON has no NaN and no infinity, so both become null.
+LENS_SCRIPT = """
+import { readFileSync } from 'node:fs';
+import * as page from './camera.mjs';
+
+const out = JSON.parse(readFileSync(0, 'utf8')).map(({ cam, pixels, points, view }) => ({
+  fold: page.foldR2(cam),
+  normalized: pixels.map(([u, v]) => page.pixelToNormalized(cam, u, v)),
+  pixels: points.map(([x, y]) => page.normalizedToPixel(cam, x, y)),
+  box: page.normalizedBox(cam, ...view),
+}));
+console.log(JSON.stringify(out));
+"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js")
+def test_page_lens_model_matches_the_camera(tmp_path):
+    static = Path(pix2geo.explorer.__file__).parent / "static"
+    shutil.copy(static / "camera.js", tmp_path / "camera.mjs")
+    (tmp_path / "run.mjs").write_text(LENS_SCRIPT)
+
+    # Lenses with no fold, with a fold in the image, and with a pole.
+    rng = np.random.default_rng(3)
+    scale = np.array([0.4, 0.2, 0.01, 0.01, 0.05, 0.2, 0.1, 0.02])
+    dists = [(), (-0.3, 0, 0, 0), (-0.28, 0.09, 0, 0, -0.012), (0, 0, 0, 0, 0, -0.9, 0, 0)]
+    dists += [tuple(d) for d in rng.uniform(-1, 1, (60, 8)) * scale]
+    cams = [CameraIntrinsics.from_fov(640, 480, hfov=100, dist=d) for d in dists]
+
+    # The pixels of a part of the view, and points far past the image edge.
+    u0, v0, u1, v1 = part = (300.0, -0.5, 639.5, 300.0)
+    uu, vv = np.meshgrid(np.linspace(u0, u1, 41), np.linspace(v0, v1, 41))
+    pixels = np.stack([uu.ravel(), vv.ravel()], axis=-1)
+    points = rng.uniform(-4, 4, (400, 2))
+    req = [
+        {
+            "cam": _camera_json(c),
+            "pixels": pixels.tolist(),
+            "points": points.tolist(),
+            "view": part,
+        }
+        for c in cams
+    ]
+    run = subprocess.run(
+        ["node", "run.mjs"],
+        input=json.dumps(req),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    folded = 0
+    for cam, res in zip(cams, json.loads(run.stdout)):
+        fold = np.inf if res["fold"] is None else res["fold"]
+        assert fold == pytest.approx(cam._fold_r2, rel=1e-6)
+
+        xy = np.stack(cam.pixel_to_normalized(*pixels.T), axis=-1)
+        np.testing.assert_allclose(np.array(res["normalized"], float), xy, atol=1e-6)
+        uv = np.stack(cam.ray_to_pixel(np.c_[points, np.ones(len(points))]), axis=-1)
+        np.testing.assert_allclose(np.array(res["pixels"], float), uv, rtol=1e-9, atol=1e-6)
+
+        # The box holds each visible pixel. The page renders only the terrain in the box.
+        x, y = xy[np.isfinite(xy[:, 0])].T
+        bx0, by0, bx1, by1 = res["box"]
+        assert bx0 <= x.min() and x.max() <= bx1 and by0 <= y.min() and y.max() <= by1
+        folded += len(x) < len(xy)
+    assert 5 < folded < len(cams)
 
 
 def test_profile(session):

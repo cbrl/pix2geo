@@ -35,6 +35,28 @@ def wrap_lon(lon: ArrayLike, center: float) -> FloatArray:
     return center + np.mod(np.asarray(lon, float) - center + 180.0, 360.0) - 180.0
 
 
+def polar_plane(lat: ArrayLike, lon: ArrayLike, pole: int) -> tuple[FloatArray, FloatArray]:
+    """Convert latitude and longitude (degrees) to coordinates in a plane centered at a pole.
+
+    This is a stereographic projection of the unit sphere from the other pole.
+    ``pole`` is 1 for north and -1 for south. The pole is at ``(0, 0)`` and the
+    equator is the unit circle. These coordinates are smooth at the pole, unlike
+    longitude. A polar stereographic raster is almost linear in them.
+    """
+    phi = np.radians(lat)
+    lam = np.radians(lon)
+    q = np.cos(phi) / (1.0 + pole * np.sin(phi))
+
+    return q * np.cos(lam), q * np.sin(lam)
+
+
+def polar_plane_inverse(p1: ArrayLike, p2: ArrayLike, pole: int) -> tuple[FloatArray, FloatArray]:
+    """The latitude and longitude (degrees) of :func:`polar_plane` coordinates."""
+    lat = pole * (90.0 - 2.0 * np.degrees(np.arctan(np.hypot(p1, p2))))
+
+    return lat, np.degrees(np.arctan2(p2, p1))
+
+
 def geodetic_to_ecef(lat: ArrayLike, lon: ArrayLike, alt: ArrayLike) -> FloatArray:
     """WGS84 latitude, longitude (degrees) and height (m) to ECEF, shape ``(..., 3)``.
 

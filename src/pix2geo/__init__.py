@@ -18,6 +18,7 @@ from .geoid import ConstantGeoid, GeoidModel, PyprojGeoid, RasterGeoid, resolve_
 from .geolocator import Geolocator, GeoResult, pixel_to_geo
 from .pose import CAMERA_TO_BODY, CameraPose, euler_rotation
 from .quadtree import HeightPyramid
+from .status import RayStatus
 from .terrain import Terrain
 
 __version__ = "0.1.0"
@@ -28,6 +29,7 @@ __all__ = [
     "CameraPose",
     "GeoResult",
     "Geolocator",
+    "RayStatus",
     "Terrain",
     "pixel_to_geo",
 

@@ -9,12 +9,14 @@ from conftest import (
     ecef_reference,
     geodetic_reference,
     hills,
+    polar_terrain,
     utm_terrain,
 )
 from pix2geo import (
     CameraIntrinsics,
     CameraPose,
     Geolocator,
+    RayStatus,
     Terrain,
     ray_ellipsoid_intersection,
 )
@@ -108,8 +110,8 @@ def test_occlusion_casts_only_points_in_view(hills_terrain, monkeypatch):
 
     # Only the points in view need a ray.
     calls = []
-    trace = geo.rays_to_geo
-    monkeypatch.setattr(geo, "rays_to_geo", lambda o, d: calls.append(len(d)) or trace(o, d))
+    trace = geo._trace
+    monkeypatch.setattr(geo, "_trace", lambda o, d: calls.append(len(d)) or trace(o, d))
     _, _, visible = geo.geo_to_pixel(CAM, pose, lat, lon, alt, check_occlusion=True)
     assert calls == [in_view.sum()]
     assert 0 < visible.sum() < in_view.sum()
@@ -220,3 +222,124 @@ def test_antimeridian():
 def test_geolocator_validation(hills_terrain, kwargs):
     with pytest.raises(ValueError):
         Geolocator(hills_terrain, **kwargs)
+
+
+# ---- Ray status -------------------------------------------------------------
+
+CENTER = (CAM.cx, CAM.cy)
+
+# The DEM of the status tests: 400 x 400 posts at 500 m, about 12 km wide.
+N_FLAT = 400
+SOUTH_EDGE = LAT0 - N_FLAT / 7200
+HOLE_LAT = LAT0 + 55 / 3600
+
+
+def holed_terrain():
+    """A flat DEM at 500 m with a hole from 0.9 to 2.5 km north of the center.
+
+    One low and one high corner post make the height band deep, so a ray can go
+    far below the surface before it leaves the band.
+    """
+    h = np.full((N_FLAT, N_FLAT), 500.0, np.float32)
+    h[0, 0] = 0.0
+    h[0, -1] = 2000.0
+    h[120:170, 190:210] = np.nan
+    half = N_FLAT / 7200
+    return Terrain.from_array(h, Affine(1 / 3600, 0, LON0 - half, 0, -1 / 3600, LAT0 + half))
+
+
+@pytest.mark.parametrize("segment", [500.0, 40.0])
+@pytest.mark.parametrize(
+    ("lat", "alt", "pitch", "expected"),
+    [
+        (LAT0, 900.0, -60, RayStatus.HIT),
+        (LAT0, 900.0, 45, RayStatus.SKY),
+        (LAT0, 9000.0, 10, RayStatus.SKY),  # it never gets to the height band
+        (LAT0, 900.0, 0, RayStatus.OUTSIDE),  # it leaves the DEM below its highest post
+        (LAT0 + 1.0, 900.0, -30, RayStatus.OUTSIDE),  # it never gets to the DEM
+        (SOUTH_EDGE - 0.02, 400.0, 0, RayStatus.OUTSIDE),  # it comes in below the edge
+        (LAT0, 700.0, -10, RayStatus.HOLE),  # it meets the far side of the hole
+        (HOLE_LAT, 700.0, -90, RayStatus.HOLE),  # it goes down to the lowest height
+        (LAT0, 450.0, 45, RayStatus.UNDERGROUND),
+        (LAT0, 450.0, -45, RayStatus.UNDERGROUND),
+        (LAT0, -300.0, 80, RayStatus.UNDERGROUND),  # below the lowest post too
+    ],
+)
+def test_status(backend_name, lat, alt, pitch, expected, segment):
+    geo = Geolocator(holed_terrain(), backend=backend_name, max_segment_length=segment)
+    pose = CameraPose.from_euler(lat, LON0, alt, yaw=0, pitch=pitch, roll=0)
+    res = geo.pixel_to_geo(CAM, pose, CENTER)
+    assert RayStatus(int(res.status)) is expected
+    assert bool(res.hit) == (expected is RayStatus.HIT)
+
+    # Only a hit has a position, and it is on the terrain.
+    if expected is RayStatus.HIT:
+        assert float(res.alt) == pytest.approx(500.0, abs=0.01)
+    else:
+        assert np.isnan([res.lat, res.lon, res.alt, res.range, *res.ecef]).all()
+
+
+def test_status_max_range_and_invalid(backend_name):
+    ter = holed_terrain()
+    down = CameraPose.from_euler(LAT0, LON0, 900.0, yaw=0, pitch=-90, roll=0)
+    short = Geolocator(ter, backend=backend_name, max_range=300.0)
+    assert int(short.pixel_to_geo(CAM, down, CENTER).status) == RayStatus.MAX_RANGE
+    # Also when the ray ends above the height band.
+    high = down.with_altitude(5000.0)
+    assert int(short.pixel_to_geo(CAM, high, CENTER).status) == RayStatus.MAX_RANGE
+
+    # A pixel outside the valid area of the lens model has no ray.
+    lens = CameraIntrinsics.from_fov(1920, 1080, hfov=80, dist=(-0.3, 0, 0, 0))
+    res = Geolocator(ter, backend=backend_name).pixel_to_geo(lens, down, [(0, 0), (960, 540)])
+    assert res.status.tolist() == [RayStatus.INVALID, RayStatus.HIT]
+    assert res[1:].status.tolist() == [RayStatus.HIT]
+
+
+def test_camera_on_the_surface(hills_terrain, backend_name):
+    geo = Geolocator(hills_terrain, backend=backend_name)
+    up = CameraPose.from_euler(LAT0, LON0, 0.0, yaw=0, pitch=60, roll=0, alt_ref="agl")
+    assert int(geo.pixel_to_geo(CAM, up, CENTER).status) == RayStatus.SKY
+    down = CameraPose.from_euler(LAT0, LON0, 0.0, yaw=0, pitch=-60, roll=0, alt_ref="agl")
+    res = geo.pixel_to_geo(CAM, down, CENTER)
+    assert bool(res.hit) and float(res.range) == pytest.approx(0.0, abs=0.01)
+
+
+def test_occlusion_through_a_hole(backend_name):
+    # The line of sight goes below the surface in the hole, then below the DEM
+    # north of it. It has no terrain hit, but it does not see the last point.
+    geo = Geolocator(holed_terrain(), backend=backend_name)
+    pose = CameraPose.from_euler(LAT0, LON0, 700.0, yaw=0, pitch=-10, roll=0)
+    o, d = geo.camera_position_ecef(pose), pose.rays_to_ecef([0.0, 0.0, 1.0])
+    for distance, seen in ((800.0, True), (2000.0, True), (3000.0, False)):
+        lat, lon, alt = geodetic_reference(o + distance * d)
+        _, _, visible = geo.geo_to_pixel(CAM, pose, lat, lon, alt, check_occlusion=True)
+        assert bool(visible) == seen
+
+
+# ---- Lens model and polar rasters -------------------------------------------
+
+
+def test_point_outside_the_lens_area_is_not_visible():
+    # The distortion polynomial puts a point 61 degrees off the axis near the
+    # center of the image.
+    cam = CameraIntrinsics.from_fov(1920, 1080, hfov=80, dist=(-0.3, 0, 0, 0))
+    geo = Geolocator(flat_terrain(), backend="python")
+    pose = CameraPose.from_euler(LAT0, LON0, 1000.0, yaw=0, pitch=0, roll=0)
+    off_axis = CameraPose.from_euler(LAT0, LON0, 1000.0, yaw=61, pitch=0, roll=0)
+    point = geo.camera_position_ecef(pose) + 1000.0 * off_axis.rays_to_ecef([0.0, 0.0, 1.0])
+    u, v, visible = geo.geo_to_pixel(cam, pose, *geodetic_reference(point))
+    assert np.isnan(u) and np.isnan(v) and not visible
+
+
+@pytest.mark.parametrize(("crs", "pole"), [("EPSG:3413", 90.0), ("EPSG:3031", -90.0)])
+def test_raster_that_holds_a_pole(backend_name, crs, pole):
+    ter = polar_terrain(200, crs=crs)
+    geo = Geolocator(ter, backend=backend_name)
+
+    # Slant rays over the pole, from cameras around it and at it.
+    for off, lon in ((0.0, 0.0), (0.001, 20.0), (0.03, -100.0), (0.06, 170.0)):
+        lat = pole - np.sign(pole) * off
+        pose = CameraPose.from_euler(lat, lon, 2500.0, yaw=30, pitch=-60, roll=0)
+        res = geo.pixel_to_geo(CAM, pose, [(0, 0), CENTER, (639, 479)])
+        assert res.hit.all()
+        np.testing.assert_allclose(res.alt, ter.height_at(res.lat, res.lon), atol=0.02)

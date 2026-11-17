@@ -13,7 +13,7 @@ from numpy.typing import NDArray
 from pyproj import CRS, Transformer
 
 from . import _raster
-from ._geodesy import wrap_lon
+from ._geodesy import polar_plane, polar_plane_inverse, wrap_lon
 from ._interp import bilinear_sample, upsample_bilinear
 from ._typing import (
     ArrayLike,
@@ -39,6 +39,11 @@ TransformLike = Union[Affine, Sequence[float]]
 
 #: ``(params, lut_x, lut_y)``. See :meth:`Terrain.grid_mapping`.
 GridMapping = tuple[GridParams, GridLut, GridLut]
+
+#: A raster that comes nearer to a pole than this latitude (degrees) gets its
+#: lookup tables in the polar plane. Meridians converge fast there, so a lon/lat
+#: lattice bends too much between its points.
+_POLAR_LATITUDE = 80.0
 
 
 class Terrain:
@@ -230,14 +235,16 @@ class Terrain:
         fill_nodata: FillNodata = None,
         geoid_max_grid: int = 512,
     ) -> Terrain:
-        """Mosaic several rasters (for example DTED tiles) into one terrain.
+        """Mosaic several rasters (e.g. DTED tiles) into one terrain.
 
         Each source is a path or an open dataset, as for :meth:`from_file`.
-        All the rasters must use the same CRS. The other parameters are the
-        same as for :meth:`from_file`.
-        """
-        from rasterio.merge import merge
+        All the rasters must be north-up and use the same CRS. The other
+        parameters are the same as for :meth:`from_file`.
 
+        Tiles whose posts line up are directly copied. A mosaic of tiles with
+        different spacings uses the finest spacing, with bilinear interpolation
+        for the others.
+        """
         sources = list(sources)
         if not sources:
             raise ValueError("no files given")
@@ -256,12 +263,10 @@ class Terrain:
             if bounds is not None:
                 crs_bounds = _raster.wgs84_bounds_to_crs(bounds, crs, margin)
 
-            mosaic, transform = merge(
-                datasets, bounds=crs_bounds, indexes=[band], dtype="float32", nodata=np.nan
-            )
+            heights, transform = _raster.read_mosaic(datasets, band, crs_bounds)
 
         return cls(
-            mosaic[0],
+            heights,
             transform,
             crs,
             geoid=geoid,
@@ -325,9 +330,18 @@ class Terrain:
         return h - self.geoid.undulation(lat, lon)
 
     def bounds_wgs84(self) -> Bounds:
-        """``(west, south, east, north)`` of the data area in WGS84 degrees."""
+        """``(west, south, east, north)`` of the data area in WGS84 degrees.
+
+        An area around a pole has all the longitudes, and the pole as one limit.
+        """
         lon, lat = self.grid_to_lonlat(*_outline(*self.shape, points_per_edge=33))
-        return float(lon.min()), float(lat.min()), float(lon.max()), float(lat.max())
+        south, north = float(lat.min()), float(lat.max())
+        if self._holds_pole(1):
+            return -180.0, south, 180.0, 90.0
+        if self._holds_pole(-1):
+            return -180.0, -90.0, 180.0, north
+
+        return float(lon.min()), south, float(lon.max()), north
 
     def grid_mapping(self) -> GridMapping:
         """The (lon, lat) to grid mapping for the compute kernels.
@@ -337,7 +351,9 @@ class Terrain:
         CRSs map through lookup tables that pyproj fills on a regular
         lon/lat lattice. The kernels interpolate the tables bilinearly. The
         lattice spacing is about ``lut_step`` raster pixels, so the
-        interpolation error is far below one pixel.
+        interpolation error is far below one pixel. Longitude is singular at
+        the poles, so a raster at a pole uses a lattice in the polar plane (see
+        :func:`~pix2geo._geodesy.polar_plane`).
         """
         if self._grid_mapping is None:
             if self._is_wgs84:
@@ -369,37 +385,89 @@ class Terrain:
 
         return make_grid_params(affine, self._lon_center), unused, unused
 
+    def _pole_position(self, pole: int) -> tuple[float, float] | None:
+        """Grid coordinates of the north (1) or south (-1) pole.
+
+        None when the pole is not one regular point of the CRS. It is a line in a
+        geographic CRS and in a cylindrical projection, for example.
+        """
+        if self.crs.is_geographic:
+            return None
+
+        x, y = self.lonlat_to_grid([0.0, 90.0, 180.0, -90.0], [90.0 * pole] * 4)
+        if not (np.isfinite(x).all() and np.isfinite(y).all()):
+            return None
+        if np.ptp(x) > 1e-3 or np.ptp(y) > 1e-3:
+            return None
+
+        return float(x[0]), float(y[0])
+
+    def _holds_pole(self, pole: int) -> bool:
+        """True when the north (1) or south (-1) pole is inside the raster."""
+        rows, cols = self.shape
+        position = self._pole_position(pole)
+        if position is None:
+            return False
+        x, y = position
+
+        return 0 <= x <= cols - 1 and 0 <= y <= rows - 1
+
+    def _lattice_pole(self, lat: FloatArray) -> int:
+        """The pole (1 or -1) whose plane suits the lookup tables, or 0 for lon/lat.
+
+        ``lat`` holds the latitudes of the raster outline. The polar plane is for
+        a raster that holds a pole, and for a raster that comes near one.
+        """
+        for pole in (1, -1):
+            if self._holds_pole(pole):
+                return pole
+            near = np.nanmax(pole * lat) > _POLAR_LATITUDE and np.nanmin(pole * lat) > 0
+            if near and self._pole_position(pole) is not None:
+                return pole
+
+        return 0
+
     def _lut_grid_mapping(self) -> GridMapping:
         rows, cols = self.shape
 
         # The lattice covers the raster outline one pixel beyond the outer posts.
+        # Its axes are p1 and p2: longitude and latitude, or polar plane coordinates.
         lon, lat = self.grid_to_lonlat(*_outline(rows, cols, points_per_edge=65, pad=1.0))
-        center = float(self.grid_to_lonlat(cols / 2.0, rows / 2.0)[0])
-        lon = wrap_lon(lon, center)
+        ok = np.isfinite(lon) & np.isfinite(lat)
+        lon, lat = lon[ok], lat[ok]
+        pole = self._lattice_pole(lat)
+        center = None
+        if pole:
+            p1, p2 = polar_plane(lat, lon, pole)
+        else:
+            center = float(self.grid_to_lonlat(cols / 2.0, rows / 2.0)[0])
+            p1, p2 = wrap_lon(lon, center), lat
 
-        # The lon/lat box around the outline, plus a 1% margin.
-        w, e = float(np.nanmin(lon)), float(np.nanmax(lon))
-        s, n = float(np.nanmin(lat)), float(np.nanmax(lat))
+        # The box around the outline, plus a 1% margin.
+        w, e = float(p1.min()), float(p1.max())
+        s, n = float(p2.min()), float(p2.max())
         pad = 0.01 * max(e - w, n - s, 1e-9)
 
-        # About one lattice point every lut_step raster pixels. Row 0 is north,
-        # as in the raster.
-        nlon = int(np.clip(math.ceil(cols / self.lut_step) + 1, 2, self.lut_max_size))
-        nlat = int(np.clip(math.ceil(rows / self.lut_step) + 1, 2, self.lut_max_size))
-        lons = np.linspace(w - pad, e + pad, nlon)
-        lats = np.linspace(n + pad, s - pad, nlat)
+        # About one lattice point every lut_step raster pixels. Row 0 has the
+        # largest p2, so it is north in a lon/lat lattice, as in the raster.
+        n1 = int(np.clip(math.ceil(cols / self.lut_step) + 1, 2, self.lut_max_size))
+        n2 = int(np.clip(math.ceil(rows / self.lut_step) + 1, 2, self.lut_max_size))
+        a1 = np.linspace(w - pad, e + pad, n1)
+        a2 = np.linspace(n + pad, s - pad, n2)
 
         # The exact grid coordinates at each lattice point. pyproj gives inf
         # where a projection fails. Store those as NaN.
-        gx, gy = self.lonlat_to_grid(*np.meshgrid(lons, lats))
+        g1, g2 = np.meshgrid(a1, a2)
+        lat, lon = polar_plane_inverse(g1, g2, pole) if pole else (g2, g1)
+        gx, gy = self.lonlat_to_grid(lon, lat)
         gx = np.where(np.isfinite(gx), gx, np.nan)
         gy = np.where(np.isfinite(gy), gy, np.nan)
 
-        # (lon, lat) to fractional lattice indices.
-        dlon = lons[1] - lons[0]
-        dlat = lats[1] - lats[0]
-        affine = (1.0 / dlon, 0.0, -lons[0] / dlon, 0.0, 1.0 / dlat, -lats[0] / dlat)
-        params = make_grid_params(affine, center, use_lut=True)
+        # (p1, p2) to fractional lattice indices.
+        d1 = a1[1] - a1[0]
+        d2 = a2[1] - a2[0]
+        affine = (1.0 / d1, 0.0, -a1[0] / d1, 0.0, 1.0 / d2, -a2[0] / d2)
+        params = make_grid_params(affine, center, use_lut=True, pole=pole)
 
         return params, np.ascontiguousarray(gx), np.ascontiguousarray(gy)
 

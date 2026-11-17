@@ -90,3 +90,40 @@ def test_bad_intrinsics():
         CameraIntrinsics(800, 600, np.inf, 1000.0, 400.0, 300.0)
     with pytest.raises(ValueError, match="size"):
         CameraIntrinsics(0, 600, 1000.0, 1000.0, 400.0, 300.0)
+
+
+def test_distortion_fold():
+    # x (1 - 0.3 x^2) grows up to x = sqrt(1 / 0.9), which is 46.5 degrees off the axis.
+    cam = CameraIntrinsics.from_fov(1920, 1080, hfov=80, dist=(-0.3, 0, 0, 0))
+    angle = np.radians([-70.0, -46.6, -46.4, 0.0, 30.0, 46.4, 46.6, 61.0, 70.0])
+    u, v = cam.ray_to_pixel(np.stack([np.sin(angle), 0 * angle, np.cos(angle)], axis=-1))
+    expected = np.abs(np.degrees(angle)) < 46.5
+    np.testing.assert_array_equal(np.isfinite(u), expected)
+    np.testing.assert_array_equal(np.isfinite(v), expected)
+
+    # No pixel gives a ray past the fold. The image corners see nothing.
+    uu, vv = np.meshgrid(np.arange(0, 1920, 7.0), np.arange(0, 1080, 7.0))
+    rays = cam.pixel_to_ray(uu, vv)
+    assert np.nanmax(np.degrees(np.arccos(rays[..., 2]))) < 46.6
+    assert np.isnan(rays[0, 0]).all() and np.isfinite(rays[77, 137]).all()
+
+
+def test_no_fold_without_distortion_limit():
+    # Pincushion distortion always grows, so each direction in front has a pixel.
+    cam = CameraIntrinsics.from_fov(640, 480, hfov=60, dist=(0.2, 0.0, 0.0, 0.0))
+    u, _ = cam.ray_to_pixel([[np.tan(np.radians(80.0)), 0.0, 1.0]])
+    assert np.isfinite(u).all()
+
+
+def test_distortion_inverse_covers_the_lens_area():
+    # Random lenses: each direction inside the valid area comes back from its pixel.
+    rng = np.random.default_rng(8)
+    for _ in range(40):
+        k1, k2, k3 = rng.uniform([-0.4, -0.1, -0.05], [0.3, 0.2, 0.05])
+        p1, p2 = rng.uniform(-2e-3, 2e-3, 2)
+        cam = CameraIntrinsics.from_fov(1000, 800, hfov=90, dist=(k1, k2, p1, p2, k3))
+        r = min(1.2, 0.95 * np.sqrt(cam._fold_r2)) * np.sqrt(rng.uniform(0, 1, 300))
+        a = rng.uniform(0, 2 * np.pi, 300)
+        rays = np.stack([r * np.cos(a), r * np.sin(a), np.ones(300)], axis=-1)
+        rays /= np.linalg.norm(rays, axis=-1, keepdims=True)
+        np.testing.assert_allclose(cam.pixel_to_ray(*cam.ray_to_pixel(rays)), rays, atol=1e-7)

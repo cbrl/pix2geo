@@ -1,10 +1,14 @@
+import os
+import subprocess
+import sys
 from collections import Counter
+from pathlib import Path
 
 import numpy as np
 import pytest
 from affine import Affine
 
-from conftest import BACKEND_ATOL, LAT0, LON0, ecef_reference, utm_terrain
+from conftest import BACKEND_ATOL, LAT0, LON0, ecef_reference, polar_terrain, utm_terrain
 from pix2geo import (
     Backend,
     CameraIntrinsics,
@@ -41,12 +45,18 @@ def test_kernel_bowring_matches_true_coordinates():
         assert hh == pytest.approx(h[i], abs=1e-6)
 
 
-@pytest.mark.parametrize("make", ["wgs84", "utm"])
+@pytest.mark.parametrize("make", ["wgs84", "utm", "pole", "near_pole"])
 def test_kernel_grid_mapping_matches_pyproj(make, hills_terrain):
-    ter = hills_terrain if make == "wgs84" else utm_terrain(300)
+    ter = {
+        "wgs84": lambda: hills_terrain,
+        "utm": lambda: utm_terrain(300),
+        "pole": lambda: polar_terrain(200),
+        "near_pole": lambda: polar_terrain(200, spacing=1000.0, center=(150e3, -60e3)),
+    }[make]()
     params, lut_x, lut_y = ter.grid_mapping()
     mode = _kernel.MODE_AFFINE if make == "wgs84" else _kernel.MODE_LUT
     assert params[_kernel.P_MODE] == mode
+    assert params[_kernel.P_POLE] == (1 if "pole" in make else 0)
     rng = np.random.default_rng(9)
     gx = rng.uniform(0, ter.shape[1] - 1, 500)
     gy = rng.uniform(0, ter.shape[0] - 1, 500)
@@ -116,6 +126,38 @@ def test_quadtree_prunes_cell_tests():
     # near the hit get the exact test.
     assert calls["trace_segment"] > 25
     assert 0 < calls["bilinear_hit"] < 20
+
+
+def test_numba_cache_works_in_a_new_process(tmp_path):
+    pytest.importorskip("numba")
+    script = """
+import numpy as np
+from affine import Affine
+from pix2geo import Terrain, get_backend
+from pix2geo.backends.numba_backend import kernels
+
+terrain = Terrain.from_array(np.zeros((4, 4), np.float32), Affine(1, 0, 0, 0, -1, 4))
+get_backend("numba").trace_rays(terrain, [[7e6, 0, 0]], [[-1.0, 0, 0]])
+stats = kernels.trace_rays.stats
+print(len(stats.cache_hits), len(stats.cache_misses))
+"""
+    env = {
+        **os.environ,
+        "NUMBA_CACHE_DIR": str(tmp_path),
+        "PYTHONPATH": str(Path(_kernel.__file__).parents[2]),
+    }
+
+    # The first process compiles the kernel. The second one only loads it, and it
+    # adds no files.
+    counts, files = [], []
+    for _ in range(2):
+        run = subprocess.run(
+            [sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True
+        )
+        counts.append(run.stdout.split())
+        files.append(sorted(p.name for p in tmp_path.rglob("*.nb*")))
+    assert counts == [["0", "1"], ["1", "0"]]
+    assert files[0] == files[1]
 
 
 def test_host_bowring_matches_true_coordinates():

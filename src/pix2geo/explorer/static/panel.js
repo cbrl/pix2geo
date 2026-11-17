@@ -16,11 +16,14 @@ function rangeHtml(r) {
   return r.status === 'fallback' ? `${range} <span class="tag fallback">fallback</span>` : range;
 }
 
+// The reason why a ray has no terrain point. A pixel with no ray has no ray end.
+const missText = (r) => (r.end ? 'The ray misses the terrain' : 'The pixel is outside the area of the lens model');
+
 // ---- Hover tip --------------------------------------------------------------
 
 export function tipHtml(r) {
   const pixel = `<span class="muted">${num(r.u, 1)}, ${num(r.v, 1)}</span>`;
-  if (r.status === 'miss') return `${pixel}<br>The ray misses the terrain`;
+  if (r.status === 'miss') return `${pixel}<br>${missText(r)}`;
   return [
     pixel,
     `${deg(r.lat, 6)}, ${deg(r.lon, 6)}`,
@@ -75,7 +78,8 @@ export function pickHead(p, n) {
 export function pickFacts(r) {
   if (!r) return '';
   if (r.status === 'miss') {
-    return fact('Ray', 'The ray misses the terrain. The fallback surface (Rays) gives it a point.', '', true);
+    const help = r.end ? ' The fallback surface (Rays) gives it a point.' : '';
+    return fact('Ray', `${missText(r)}.${help}`, '', true);
   }
   const facts = [
     fact('Position', `${dms(r.lat, 'N', 'S')}, ${dms(r.lon, 'E', 'W')}`),

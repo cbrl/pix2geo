@@ -14,7 +14,7 @@ import { CSS2DRenderer, CSS2DObject } from 'three/addons/renderers/CSS2DRenderer
 
 import { POINT_FRAG, POINT_VERT, TERRAIN_FRAG, TERRAIN_VERT } from './shaders.js';
 import { ORANGES, lut, terrainLut } from './colormaps.js';
-import { pixelToNormalized } from './camera.js';
+import { clampToLens } from './camera.js';
 import { niceStep } from './util.js';
 
 export const LAYER_3D = 1;
@@ -410,17 +410,19 @@ export class Scene3D {
     const { dirs, ends, status, corners } = res.border;
     const depth = this.iconDepth;
 
-    // The image edge on the plane at the icon depth in front of the camera.
+    // The image edge on the plane at the icon depth in front of the camera. A
+    // border pixel outside the lens area has no ray, so it is null.
     const rim = dirs.map((d) => {
+      if (!d) return null;
       const s = depth / (d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2]);
       return [P[0] + s * d[0], P[1] + s * d[1], P[2] + s * d[2]];
     });
     const seg = [];
-    for (let i = 0; i + 1 < rim.length; i++) seg.push(...rim[i], ...rim[i + 1]);
-    for (const k of corners) seg.push(...P, ...rim[k]);
+    for (let i = 0; i + 1 < rim.length; i++) if (rim[i] && rim[i + 1]) seg.push(...rim[i], ...rim[i + 1]);
+    for (const k of corners) if (rim[k]) seg.push(...P, ...rim[k]);
 
     // A triangle above the top edge marks the top of the image.
-    if (corners.length === 4) {
+    if (rim[corners[0]] && rim[corners[1]]) {
       const tl = rim[corners[0]], tr = rim[corners[1]];
       const mid = tl.map((x, i) => (x + tr[i]) / 2);
       const half = tl.map((x, i) => 0.15 * (tr[i] - x));
@@ -434,7 +436,7 @@ export class Scene3D {
 
     // The corner rays to their ends, and the footprint of the landed border.
     const edges = [];
-    for (const k of corners) edges.push(...P, ...ends[k]);
+    for (const k of corners) if (ends[k]) edges.push(...P, ...ends[k]);
     this.edges.set(edges);
     const foot = [];
     for (let i = 0; i + 1 < ends.length; i++) {
@@ -446,7 +448,7 @@ export class Scene3D {
   }
 
   // A grid mesh on the icon plane with the camera image. Distortion bends
-  // its edges, as it bends the rim.
+  // its edges, as it bends the rim. The mesh ends at the edge of the lens area.
   setImagePlane(res, opts) {
     const cam = opts.camera;
     if (!opts.frustumImage || !opts.imageTexture) {
@@ -460,12 +462,9 @@ export class Scene3D {
     const pos = [], uv = [], index = [];
     for (let j = 0; j <= nv; j++) {
       for (let i = 0; i <= nu; i++) {
-        const u = -0.5 + cam.width * i / nu;
-        const v = -0.5 + cam.height * j / nv;
-        let [x, y] = pixelToNormalized(cam, u, v);
-        if (!Number.isFinite(x)) [x, y] = [0, 0];
+        const [u, v, x, y] = clampToLens(cam, -0.5 + cam.width * i / nu, -0.5 + cam.height * j / nv);
         for (let k = 0; k < 3; k++) pos.push(P[k] + depth * (x * ax[k] + y * ay[k] + az[k]));
-        uv.push(i / nu, 1 - j / nv);
+        uv.push((u + 0.5) / cam.width, 1 - (v + 0.5) / cam.height);
       }
     }
     for (let j = 0; j < nv; j++) {

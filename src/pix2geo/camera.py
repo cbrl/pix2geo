@@ -13,8 +13,10 @@ is ``(0, 0)`` and the top-left image corner is ``(-0.5, -0.5)``.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import numpy as np
 
@@ -189,31 +191,63 @@ class CameraIntrinsics:
 
     # ---- Distortion Models --------------------------------------------------
 
+    @cached_property
+    def _fold_r2(self) -> float:
+        """The squared undistorted radius where the radial distortion folds back.
+
+        The model's polynomials  fit the lens only inside its field of view.
+        Farther out, the distorted radius can stop to grow and fall again. The
+        model then puts points far outside the view back into the image. Infinity
+        when the distorted radius always grows.
+        """
+        k1, k2, _, _, k3, k4, k5, k6 = self.dist + (0.0,) * (8 - len(self.dist))
+
+        # The distorted radius is r N(s) / D(s) with s = r^2. Its derivative has
+        # the sign of N D + 2 s (N' D - N D'). The fold is at the first positive
+        # root of this polynomial, or at the first pole of the model.
+        num = np.array([k3, k2, k1, 1.0])
+        den = np.array([k6, k5, k4, 1.0])
+        wronskian: FloatArray = np.polysub(
+            np.polymul(np.polyder(num), den),
+            np.polymul(num, np.polyder(den)),
+        )
+        slope = np.polyadd(np.polymul(num, den), np.polymul([2.0, 0.0], wronskian))
+        roots = np.concatenate([np.roots(slope), np.roots(den)])
+        real = roots.real[(np.abs(roots.imag) <= 1e-9 * np.abs(roots)) & (roots.real > 0)]
+
+        return float(real.min()) if real.size else math.inf
+
+    def _in_lens(self, x: FloatArray, y: FloatArray, det: FloatArray) -> BoolArray:
+        """True where the distortion model is valid: from the center to the first fold.
+
+        ``det`` is the determinant of the Jacobian at ``(x, y)``. It adds the
+        effect of the tangential terms, which move the fold a little.
+        """
+        return (x * x + y * y < self._fold_r2) & (det > 0)
+
     def _distort(self, x: FloatArray, y: FloatArray) -> tuple[FloatArray, FloatArray]:
-        """Undistorted to distorted normalized image coordinates."""
-        # Missing coefficients are zero.
-        d = self.dist + (0.0,) * (8 - len(self.dist))
-        k1, k2, p1, p2, k3, k4, k5, k6 = d
+        """Undistorted to distorted normalized image coordinates.
 
-        # The radial factor is a ratio of polynomials in r^2 (k1 to k6). The
-        # tangential terms (p1, p2) model a lens that is not parallel to the sensor.
-        r2 = x * x + y * y
-        radial = (1 + r2 * (k1 + r2 * (k2 + r2 * k3))) / (1 + r2 * (k4 + r2 * (k5 + r2 * k6)))
-        xd = x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
-        yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
+        Points outside the valid area of the lens model give NaN.
+        """
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            xd, yd, j11, j12, j22 = self._distort_with_jacobian(x, y)
+            ok = self._in_lens(x, y, j11 * j22 - j12 * j12)
 
-        return xd, yd
+        return np.where(ok, xd, np.nan), np.where(ok, yd, np.nan)
 
     def _distort_with_jacobian(
         self,
         x: FloatArray,
         y: FloatArray,
     ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, FloatArray]:
-        """:meth:`_distort`, and its Jacobian ``[[j11, j12], [j12, j22]]`` (symmetric)."""
+        """The distortion polynomials and their Jacobian ``[[j11, j12], [j12, j22]]``."""
+        # Missing coefficients are zero.
         d = self.dist + (0.0,) * (8 - len(self.dist))
         k1, k2, p1, p2, k3, k4, k5, k6 = d
 
-        # The radial factor num / den and its derivative with respect to r^2.
+        # The radial factor num / den is a ratio of polynomials in r^2 (k1 to k6).
+        # d_radial is its derivative with respect to r^2.
         r2 = x * x + y * y
         num = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
         den = 1 + r2 * (k4 + r2 * (k5 + r2 * k6))
@@ -222,6 +256,7 @@ class CameraIntrinsics:
         d_den = k4 + r2 * (2 * k5 + 3 * k6 * r2)
         d_radial = (d_num - radial * d_den) / den
 
+        # The tangential terms (p1, p2) model a lens that is not parallel to the sensor.
         xy = x * y
         xd = x * radial + 2 * p1 * xy + p2 * (r2 + 2 * x * x)
         yd = y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * xy
@@ -265,12 +300,14 @@ class CameraIntrinsics:
             y = y - (j11 * ey - j12 * ex) / det
         else:
             # No break: get the error of the last step.
-            fx_, fy_ = self._distort(x, y)
+            fx_, fy_, j11, j12, j22 = self._distort_with_jacobian(x, y)
             ex = fx_ - xd
             ey = fy_ - yd
 
-        # Points that did not converge have no inverse.
-        bad = np.hypot(ex, ey) > 1e-9
+        # Points that did not converge have no inverse. A solution past the fold
+        # of the model is not a direction that the lens sees.
+        ok = self._in_lens(x, y, j11 * j22 - j12 * j12)
+        bad = ~(ok & (np.hypot(ex, ey) <= 1e-9))
         if np.any(bad):
             x = np.where(bad, np.nan, x)
             y = np.where(bad, np.nan, y)
@@ -311,7 +348,9 @@ class CameraIntrinsics:
     def ray_to_pixel(self, rays: ArrayLike) -> tuple[FloatArray, FloatArray]:
         """Camera-frame directions (or points) to pixel coordinates.
 
-        Directions with ``z <= 0`` point behind the camera and give NaN.
+        Directions with ``z <= 0`` point behind the camera and give NaN. So do
+        directions outside the valid area of the lens model, which the distortion
+        polynomials would put at a wrong place in the image.
         """
         rays = np.asarray(rays, dtype=float)
         # Project onto the z = 1 plane: the normalized image coordinates.

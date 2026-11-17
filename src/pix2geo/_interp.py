@@ -87,3 +87,36 @@ def upsample_bilinear(
     wr_col = wr.astype(dtype)[:, None]
 
     return tmp[r0, :] * (1 - wr_col) + tmp[r1, :] * wr_col
+
+
+def resample_bilinear(grid: NDArray[np.float32], rows: ArrayLike, cols: ArrayLike) -> NDArray:
+    """Bilinear interpolation of ``grid`` at each pair of a row and a column position.
+
+    The positions are fractional indices with integer values at the posts, as in
+    :func:`bilinear_sample`. The outer pixels reach half a pixel beyond the outer
+    posts. There, the surface continues in a straight line. Positions farther out
+    give NaN. NaN posts make their cells NaN, but not a position exactly on
+    another post.
+    """
+
+    def weights(pos: FloatArray, n: int) -> tuple[IntArray, IntArray, NDArray[np.float32]]:
+        # The two neighbor posts of each position, and the weight of the second.
+        k = np.clip(np.floor(pos), 0, max(n - 2, 0)).astype(np.int64)
+        w = pos - k if n > 1 else np.zeros(len(pos))
+
+        # A position on a post uses only that post. Then a NaN neighbor has no
+        # effect. The tolerance covers the round-off of the raster transforms.
+        w = np.where(np.abs(w - np.round(w)) < 1e-4, np.round(w), w)
+        first = k + (w == 1.0)
+        second = np.minimum(k + (w != 0.0), n - 1)
+        w[(pos < -0.5 - 1e-4) | (pos > n - 0.5 + 1e-4)] = np.nan
+
+        return first, second, w.astype(np.float32)
+
+    r0, r1, wr = weights(np.asarray(rows, float), grid.shape[0])
+    c0, c1, wc = weights(np.asarray(cols, float), grid.shape[1])
+
+    # Interpolate along the columns first, then along the rows.
+    tmp = grid[:, c0] * (1 - wc) + grid[:, c1] * wc
+
+    return tmp[r0] * (1 - wr[:, None]) + tmp[r1] * wr[:, None]

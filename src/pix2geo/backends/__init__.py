@@ -118,9 +118,14 @@ class Backend:
         It cuts the rest into equal segments of at most ``max_segment_length``
         meters.
 
-        Returns a ``(4, n)`` array: the ray parameter ``t`` of the first hit,
-        and the latitude, longitude (degrees) and ellipsoidal height of the
-        hit point. A miss gives NaN in all four rows.
+        Returns a ``(5, n)`` array:
+
+        * Row 0: the ray parameter ``t`` where the ray stops. This is the first
+          hit, or the first point where a ray without a hit is known to be
+          below the surface. NaN when the ray stays above the surface.
+        * Rows 1 to 3: the latitude, longitude (degrees), and ellipsoidal height
+          of the hit point. NaN without a hit.
+        * Row 4: the :class:`~pix2geo.status.RayStatus` value.
         """
         return self._trace_rays(
             terrain,

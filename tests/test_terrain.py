@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from affine import Affine
 
-from conftest import LAT0, LON0, UTM, hills, utm_transform, write_geotiff
+from conftest import LAT0, LON0, UTM, hills, polar_terrain, utm_transform, write_geotiff
 from pix2geo import ConstantGeoid, HeightPyramid, RasterGeoid, Terrain
 
 
@@ -152,3 +152,80 @@ def test_nodata_sources():
     assert np.isnan(t.heights[6, 6]) and np.isnan(t.heights[7, 7])
     assert np.isfinite(t.h_max)
     assert t.pyramid.levels[-1][0, 0] == t.h_max
+
+
+# ---- Mosaics and polar rasters ----------------------------------------------
+
+
+@pytest.mark.parametrize("fraction", [0.0, 0.3, 0.5, 0.7])
+def test_from_files_bounds_do_not_move_the_posts(tmp_path, fraction):
+    h, tr = hills(rows=200, cols=300)
+    left = write_geotiff(tmp_path / "a.tif", h[:, :150].copy(), tr)
+    right = write_geotiff(tmp_path / "b.tif", h[:, 150:].copy(), tr * Affine.translation(150, 0))
+    whole = write_geotiff(tmp_path / "c.tif", h, tr)
+    w, n = tr * (100 + fraction, 50 + fraction)
+    e, s = tr * (200 + fraction, 150 + fraction)
+    one = Terrain.from_file(whole, bounds=(w, s, e, n))
+    t = Terrain.from_files([left, right], bounds=(w, s, e, n))
+    assert t.transform.almost_equals(one.transform, 1e-9)
+    np.testing.assert_array_equal(t.heights, one.heights)
+    with pytest.raises(ValueError, match="overlap"):
+        Terrain.from_files([left, right], bounds=(10.0, 10.0, 11.0, 11.0))
+
+
+def slope_tile(path, west, south, cols, lon_width=0.1, rows=360):
+    """A 0.1 degree high tile whose height is a plane in longitude and latitude."""
+    dx, dy = lon_width / cols, 0.1 / rows
+    lon = west + (np.arange(cols) + 0.5) * dx
+    lat = south + 0.1 - (np.arange(rows) + 0.5) * dy
+    h = (36000 * (lon[None, :] - 10) + 5000 * (lat[:, None] - 50)).astype(np.float32)
+    return write_geotiff(path, h, Affine(dx, 0, west, 0, -dy, south + 0.1))
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)])
+def test_from_files_with_different_spacings(tmp_path, order):
+    # Like Copernicus and DTED tiles at 50 degrees: the northern tiles have a
+    # larger longitude spacing. The mosaic of a plane must be the same plane.
+    paths = [
+        slope_tile(tmp_path / "south.tif", 10.0, 49.9, cols=720, lon_width=0.2),
+        slope_tile(tmp_path / "north_west.tif", 10.0, 50.0, cols=240),
+        slope_tile(tmp_path / "north_east.tif", 10.1, 50.0, cols=240),
+    ]
+    t = Terrain.from_files([paths[k] for k in order])
+    assert t.shape == (720, 720)  # the finest spacing
+    rng = np.random.default_rng(1)
+    lon, lat = rng.uniform(10.001, 10.199, 5000), rng.uniform(49.901, 50.099, 5000)
+    expected = 36000 * (lon - 10) + 5000 * (lat - 50)
+    np.testing.assert_allclose(t.height_at(lat, lon), expected, rtol=0, atol=0.01)
+
+
+def test_from_files_resampling_keeps_holes(tmp_path):
+    # A coarse tile with one nodata post, in a mosaic with a finer tile.
+    h = np.full((20, 20), 100.0, np.float32)
+    h[10, 10] = -9999
+    coarse = write_geotiff(tmp_path / "a.tif", h, Affine(0.02, 0, 0, 0, -0.01, 1), nodata=-9999)
+    fine = write_geotiff(
+        tmp_path / "b.tif", np.full((20, 40), 100.0, np.float32), Affine(0.01, 0, 0, 0, -0.01, 0.8)
+    )
+    one, t = Terrain.from_file(coarse), Terrain.from_files([fine, coarse])
+    assert t.shape == (40, 40)
+    # The cells around the post are holes, and only those.
+    holes = np.isnan(t.heights)
+    rows, cols = np.nonzero(holes)
+    assert set(rows) == {10} and holes.sum() == 4
+    lon, lat = t.grid_to_lonlat(cols, rows)
+    assert np.isnan(one.height_at(lat, lon)).all()
+
+
+def test_bounds_of_a_raster_that_holds_a_pole():
+    w, s, e, n = polar_terrain(200).bounds_wgs84()
+    assert (w, e, n) == (-180.0, 180.0, 90.0) and 89.8 < s < 89.9
+    w, s, e, n = polar_terrain(200, crs="EPSG:3031").bounds_wgs84()
+    assert (w, s, e) == (-180.0, -90.0, 180.0) and -89.9 < n < -89.8
+
+
+def test_cylindrical_raster_at_a_pole_uses_the_lonlat_lattice():
+    # The pole is a line in this CRS (EASE-Grid 2.0 Global), not a point.
+    h = np.full((100, 100), 10.0, np.float32)
+    t = Terrain.from_array(h, Affine(1000, 0, 0, 0, -1000, 7314540), "EPSG:6933")
+    assert t._lattice_pole(np.array([80.0, 89.9])) == 0
