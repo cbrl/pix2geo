@@ -206,6 +206,8 @@ uniform float uSkew;
 uniform float uDist[8];
 uniform int uHasDist;
 uniform float uFoldR2;
+uniform highp sampler2D uFoldLimit;
+uniform float uFoldScale;
 uniform vec2 uSize;
 uniform vec3 uUp;
 uniform float uSinDip;
@@ -237,20 +239,50 @@ vec2 distortJ(vec2 p, out vec3 J) {
   );
 }
 
-// Undo the distortion. 'ok' is false outside the valid area of the lens model,
-// which ends at the squared radius uFoldR2. See foldR2 in camera.js.
-vec2 undistort(vec2 pd, out bool ok) {
-  vec2 p = pd;
-  vec3 J;
-  for (int i = 0; i < 20; i++) {
-    vec2 e = distortJ(p, J) - pd;
-    float det = J.x * J.z - J.y * J.y;
-    det = abs(det) < 1e-12 ? 1e-12 : det;
-    p -= vec2(J.z * e.x - J.y * e.y, J.x * e.y - J.y * e.x) / det;
+// True where the lens model is valid, as inLens in camera.js. The table of hiddenFolds
+// is in uFoldLimit. uFoldScale is 0 for a lens with no hidden fold.
+bool inLens(vec2 p, vec3 J) {
+  if (!(dot(p, p) < uFoldR2 && J.x * J.z - J.y * J.y > 0.0)) return false;
+  if (uFoldScale == 0.0) return true;
+  float r = length(p);
+  int k = min(int(atan(r) * uFoldScale), textureSize(uFoldLimit, 0).x - 1);
+  return uDist[3] * p.x + uDist[2] * p.y >= r * texelFetch(uFoldLimit, ivec2(k, 0), 0).r;
+}
+
+// The undistorted radius where the inverse starts. See startRadius in camera.js.
+float startRadius(float rd) {
+  float p = 3.0 * length(vec2(uDist[2], uDist[3]));
+  float a = 0.0, b = min(sqrt(uFoldR2), 1e4);
+  for (int i = 0; i < 28; i++) {
+    float r = 0.5 * (a + b), s = r * r;
+    float num = 1.0 + s * (uDist[0] + s * (uDist[1] + s * uDist[4]));
+    float den = 1.0 + s * (uDist[5] + s * (uDist[6] + s * uDist[7]));
+    if (r * num / den + p * s < rd) a = r; else b = r;
   }
-  float err = length(distortJ(p, J) - pd);
-  ok = err < 1e-4 && dot(p, p) < uFoldR2 && J.x * J.z - J.y * J.y > 0.0;
-  return p;
+  return a;
+}
+
+// Undo the distortion, as undistort in camera.js. 'ok' is false outside the valid
+// area of the lens model.
+vec2 undistort(vec2 pd, out bool ok) {
+  float rd = length(pd);
+  vec2 best = rd > 0.0 ? pd * (startRadius(rd) / rd) : pd;
+  vec2 stp = vec2(0.0);
+  float err = 1e30;
+  for (int i = 0; i < 12; i++) {
+    vec3 J;
+    vec2 p = best - stp;
+    vec2 e = distortJ(p, J) - pd;
+    if (length(e) < err && inLens(p, J)) {
+      best = p;
+      err = length(e);
+      stp = vec2(J.z * e.x - J.y * e.y, J.x * e.y - J.y * e.x) / (J.x * J.z - J.y * J.y);
+    } else {
+      stp *= 0.5;
+    }
+  }
+  ok = err < 1e-4;
+  return best;
 }
 
 void main() {

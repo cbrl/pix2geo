@@ -217,13 +217,66 @@ class CameraIntrinsics:
 
         return float(real.min()) if real.size else math.inf
 
+    @cached_property
+    def _hidden_folds(self) -> tuple[FloatArray, FloatArray] | None:
+        """Where the tangential terms fold the image inside the radial fold.
+
+        Let ``P = (p2, p1)``, and let ``c`` be the part of ``P`` along the
+        direction from the center to a point at the radius ``r``. With the radial
+        factor ``R`` and ``g = d(r R)/dr``, the determinant of the Jacobian is
+
+            (g + 6 c r) (R + 2 c r) - 4 r^2 (|P|^2 - c^2)
+
+        It is positive at the center. On the way out, it falls to zero where ``c``
+        is equal to the larger root of this quadratic, ``c0(r)``. Thus a point is
+        behind a fold when ``c`` is less than ``c0`` at any smaller radius.
+
+        Returns radii and the largest ``c0`` up to each radius. None for a lens
+        where the sign of the determinant alone finds each point behind a fold.
+        """
+        k1, k2, p1, p2, k3, k4, k5, k6 = self.dist + (0.0,) * (8 - len(self.dist))
+        p = math.hypot(p1, p2)
+        if p == 0:
+            return None
+
+        r = self._start_radii[1]
+        s = r * r
+        den = 1 + s * (k4 + s * (k5 + s * k6))
+        radial = (1 + s * (k1 + s * (k2 + s * k3))) / den
+        d_num = k1 + s * (2 * k2 + 3 * k3 * s)
+        d_den = k4 + s * (2 * k5 + 3 * k6 * s)
+        g = radial + 2 * s * (d_num - radial * d_den) / den
+
+        # This form of the root prevents cancellation. Without a real root, the
+        # determinant is positive in each direction. No c is less than -p, so the
+        # value -2 p means "no fold".
+        b = g + 3 * radial
+        disc = b * b - 16 * (g * radial - 4 * p * p * s)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            c0 = (4 * p * p * s - g * radial) / (r * (b + np.sqrt(disc)))
+        c0 = np.where(disc >= 0, np.maximum(c0, -2 * p), -2 * p)
+        limit = np.maximum.accumulate(c0)
+
+        # A fold hides points only where the determinant becomes positive again.
+        hides = (limit > -p) & (np.maximum(c0, -p) < limit)
+
+        return (r, limit) if np.any(hides) else None
+
     def _in_lens(self, x: FloatArray, y: FloatArray, det: FloatArray) -> BoolArray:
         """True where the distortion model is valid: from the center to the first fold.
 
         ``det`` is the determinant of the Jacobian at ``(x, y)``. It adds the
         effect of the tangential terms, which move the fold a little.
         """
-        return (x * x + y * y < self._fold_r2) & (det > 0)
+        ok = (x * x + y * y < self._fold_r2) & (det > 0)
+        if self._hidden_folds is not None:
+            radii, limit = self._hidden_folds
+            p1, p2 = self.dist[2:4]
+            r = np.hypot(x, y)
+            k = np.searchsorted(radii, r, side="right") - 1
+            ok = ok & (p2 * x + p1 * y >= r * limit[k])
+
+        return ok
 
     def _distort(self, x: FloatArray, y: FloatArray) -> tuple[FloatArray, FloatArray]:
         """Undistorted to distorted normalized image coordinates.
@@ -268,51 +321,93 @@ class CameraIntrinsics:
 
         return xd, yd, j11, j12, j22
 
-    def _undistort(
-        self,
-        xd: FloatArray,
-        yd: FloatArray,
-        iterations: int = 20,
-    ) -> tuple[FloatArray, FloatArray]:
-        """Invert the distortion model with Newton iterations.
+    @cached_property
+    def _start_radii(self) -> tuple[FloatArray, FloatArray]:
+        """A table of distorted radii and the undistorted radii where their inverse starts.
+
+        The distorted radius always grows up to the fold, so the table can invert
+        it. The tangential terms move a point by at most ``3 |p| r^2``. The table
+        adds this to the distorted radius, so the start is not farther from the
+        center than the solution, and Newton steps do not begin near the fold.
+        """
+        k1, k2, p1, p2, k3, k4, k5, k6 = self.dist + (0.0,) * (8 - len(self.dist))
+
+        # Even steps of the view angle, up to the fold or to almost 90 degrees.
+        end = min(math.sqrt(self._fold_r2) * (1.0 - 1e-9), 1e6)
+        r = np.tan(np.linspace(0.0, math.atan(end), 2048))
+        s = r * r
+        num = 1 + s * (k1 + s * (k2 + s * k3))
+        den = 1 + s * (k4 + s * (k5 + s * k6))
+        rd = r * num / den + 3 * math.hypot(p1, p2) * s
+
+        return np.maximum.accumulate(rd), r
+
+    def _undistort(self, xd: FloatArray, yd: FloatArray) -> tuple[FloatArray, FloatArray]:
+        """Invert the distortion model.
 
         Points where the model has no inverse (outside the valid area of the
         lens model) give NaN.
         """
-        # The first guess is the distorted point itself. Distortion is small
-        # near the image center.
-        x = xd.copy()
-        y = yd.copy()
+        # The number of points that the inverse of the distortion model solves at a time.
+        _block = 16384
 
-        for _ in range(iterations):
-            # The error (ex, ey) of the current guess, after distortion.
-            fx_, fy_, j11, j12, j22 = self._distort_with_jacobian(x, y)
-            ex = fx_ - xd
-            ey = fy_ - yd
-            if np.all(np.abs(ex) + np.abs(ey) < 1e-14):
-                break
+        # Small blocks give better cache performance.
+        xd, yd = np.broadcast_arrays(xd, yd)
+        flat_x, flat_y = xd.ravel(), yd.ravel()
+        out = np.empty((2, flat_x.size))
+        for i in range(0, flat_x.size, _block):
+            block = slice(i, i + _block)
+            out[:, block] = self._undistort_block(flat_x[block], flat_y[block])
 
-            # Newton step: solve J (step_x, step_y) = (ex, ey) with the 2x2 inverse.
-            # The determinant clamp prevents a division by zero.
-            det = j11 * j22 - j12 * j12
-            det = np.where(np.abs(det) < 1e-12, 1e-12, det)
-            x = x - (j22 * ex - j12 * ey) / det
-            y = y - (j11 * ey - j12 * ex) / det
-        else:
-            # No break: get the error of the last step.
-            fx_, fy_, j11, j12, j22 = self._distort_with_jacobian(x, y)
-            ex = fx_ - xd
-            ey = fy_ - yd
+        return out[0].reshape(xd.shape), out[1].reshape(xd.shape)
 
-        # Points that did not converge have no inverse. A solution past the fold
-        # of the model is not a direction that the lens sees.
-        ok = self._in_lens(x, y, j11 * j22 - j12 * j12)
-        bad = ~(ok & (np.hypot(ex, ey) <= 1e-9))
-        if np.any(bad):
-            x = np.where(bad, np.nan, x)
-            y = np.where(bad, np.nan, y)
+    def _undistort_block(
+        self,
+        xd: FloatArray,
+        yd: FloatArray,
+    ) -> tuple[FloatArray, FloatArray]:
+        """Invert the distortion model with Newton iterations, for 1D arrays."""
+        # Points at the edge of a hidden fold need many short steps.
+        iterations = 20 if self._hidden_folds is None else 40
 
-        return x, y
+        # The start has the direction of the distorted point. A distorted radius
+        # past the end of the table has no inverse, and its NaN stays.
+        rd = np.hypot(xd, yd)
+        start = np.interp(rd, *self._start_radii, right=np.nan)
+        scale = np.divide(start, rd, out=np.ones_like(rd), where=rd > 0)
+        x, y = xd * scale, yd * scale
+
+        # The best point so far, its error, and the step from it to the next point.
+        err = np.where(np.isnan(x), np.nan, np.inf)
+        step_x = step_y = np.zeros_like(x)
+
+        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+            for _ in range(iterations + 1):
+                xt, yt = x - step_x, y - step_y
+                fx_, fy_, j11, j12, j22 = self._distort_with_jacobian(xt, yt)
+                ex = fx_ - xd
+                ey = fy_ - yd
+                err_t = np.hypot(ex, ey)
+                det = j11 * j22 - j12 * j12
+
+                # Keep a point that is better and inside the lens area.
+                better = (err_t < err) & self._in_lens(xt, yt, det)
+                x = np.where(better, xt, x)
+                y = np.where(better, yt, y)
+                err = np.where(better, err_t, err)
+                if not np.any(err > 1e-14):
+                    break
+
+                # Newton step: solve J (step_x, step_y) = (ex, ey) with the 2x2 inverse.
+                # A step that went too far becomes shorter.
+                step_x = np.where(better, (j22 * ex - j12 * ey) / det, 0.5 * step_x)
+                step_y = np.where(better, (j11 * ey - j12 * ex) / det, 0.5 * step_y)
+
+        # Points that did not converge have no inverse in the lens area. The limit
+        # follows the size of the point, because the rounding error does.
+        ok = err <= 1e-9 * np.maximum(rd, 1.0)
+
+        return np.where(ok, x, np.nan), np.where(ok, y, np.nan)
 
     # ---- Pixel <-> Ray ------------------------------------------------------
 

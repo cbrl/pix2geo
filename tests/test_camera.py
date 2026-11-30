@@ -127,3 +127,80 @@ def test_distortion_inverse_covers_the_lens_area():
         rays = np.stack([r * np.cos(a), r * np.sin(a), np.ones(300)], axis=-1)
         rays /= np.linalg.norm(rays, axis=-1, keepdims=True)
         np.testing.assert_allclose(cam.pixel_to_ray(*cam.ray_to_pixel(rays)), rays, atol=1e-7)
+
+
+def test_distortion_inverse_finds_each_pixel_of_a_wide_lens():
+    # Plain Newton steps from the distorted point miss up to a half of these pixels.
+    dists = [
+        (-0.3, 0.02, 1e-3, -1e-3),
+        (-0.38, 0.12, 5e-4, 1e-3, -0.012),
+        (0.3, 0.2, 0, 0, 0.05),
+        (-0.1, -0.05, 1e-3, 0, -0.01, 0.2, -0.05, 0.0),
+        # The error of a full Newton step grows on these: one lens is almost flat in
+        # the middle, and one has a pole.
+        (-0.0459, -0.0756, 0.0131, -0.0129, 0.0126, -0.1355, 0.0645, -0.0196),
+        (-0.2839, -0.1583, -2e-4, -1e-3, -0.0052, -0.2516, -0.1632, -0.0136),
+    ]
+    rng = np.random.default_rng(4)
+    a = rng.uniform(0, 2 * np.pi, 20000)
+    near = 1 - 10 ** rng.uniform(-6, -2, 20000)
+    share = np.where(rng.random(20000) < 0.5, near, np.sqrt(rng.uniform(0, 1, 20000)))
+    for dist in dists:
+        cam = CameraIntrinsics.from_fov(1920, 1080, hfov=150, dist=dist)
+        r = min(4.0, np.sqrt(cam._fold_r2)) * share
+        u, v = cam.ray_to_pixel(np.stack([r * np.cos(a), r * np.sin(a), np.ones_like(r)], axis=-1))
+        seen = cam.contains(u, v)
+        assert seen.sum() > 1000
+        x, y = cam.pixel_to_normalized(u[seen], v[seen])
+        np.testing.assert_allclose(x, (r * np.cos(a))[seen], atol=1e-4)
+        np.testing.assert_allclose(y, (r * np.sin(a))[seen], atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "dist",
+    [
+        # The radial part of these lenses is almost flat in the middle, so the
+        # tangential terms make a fold there on one side.
+        (-0.3801, 0.0202, 0.0014, -0.001, 0.0209),
+        (-0.1893, -0.1047, 0.0087, 0.003, 0.0338, -0.0002, -0.0302, -0.009),
+        (-0.3204, 0.0665, -0.0364, -0.0138, 0.0228, 0.1094, 0.0976, -0.0092),
+    ],
+)
+def test_no_pixel_behind_a_tangential_fold(dist):
+    cam = CameraIntrinsics.from_fov(1920, 1080, hfov=150, dist=dist)
+    rng = np.random.default_rng(6)
+    r = min(4.0, np.sqrt(cam._fold_r2)) * np.sqrt(rng.uniform(0, 1, 8000))
+    a = rng.uniform(0, 2 * np.pi, 8000)
+    x, y = r * np.cos(a), r * np.sin(a)
+
+    # The smallest determinant on the line from the center to each point. The
+    # steps can miss the exact minimum, so values near zero do not count.
+    smallest = np.full(8000, np.inf)
+    for t in np.linspace(0, 1, 400):
+        _, _, j11, j12, j22 = cam._distort_with_jacobian(t * x, t * y)
+        det = j11 * j22 - j12 * j12
+        smallest = np.minimum(smallest, det)
+    behind = (smallest < -1e-4) & (det > 0)
+    assert behind.sum() > 10
+
+    u, v = cam.ray_to_pixel(np.stack([x, y, np.ones_like(x)], axis=-1))
+    assert np.isnan(u[behind]).all() and np.isnan(v[behind]).all()
+    assert np.isfinite(u[smallest > 1e-4]).all()
+
+    # Each pixel that a direction gives comes back to this direction, also at the
+    # edge of the hidden area.
+    seen = np.isfinite(u)
+    xy = cam.pixel_to_normalized(u[seen], v[seen])
+    np.testing.assert_allclose(xy, (x[seen], y[seen]), atol=1e-4)
+
+
+def test_undistort_shapes():
+    # The inverse works in blocks, and it keeps the shape of the input.
+    cam = CameraIntrinsics.from_fov(640, 480, hfov=70, dist=(-0.2, 0.05, 1e-3, 0))
+    u, v = np.meshgrid(np.arange(0, 640, 3.0), np.arange(0, 480, 3.0))
+    x, y = cam.pixel_to_normalized(u, v)
+    assert x.shape == y.shape == u.shape
+    row = cam.pixel_to_normalized(u[100], v[100, 0])
+    np.testing.assert_allclose(row, (x[100], y[100]), atol=1e-12)
+    np.testing.assert_allclose(cam.pixel_to_normalized(u[7, 9], v[7, 9]), (x[7, 9], y[7, 9]))
+    assert cam.pixel_to_ray(u[:0], v[:0]).shape == (0, 214, 3)

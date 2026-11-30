@@ -77,8 +77,54 @@ export function foldR2(cam) {
   return folds.get(cam.dist);
 }
 
-// True where the lens model is valid. `d` is the result of distortJ at (x, y).
-const inLens = (cam, x, y, d) => x * x + y * y < foldR2(cam) && d.j11 * d.j22 - d.j12 * d.j12 > 0;
+// The largest undistorted radius of the lens area: the fold, or almost 90 degrees.
+const lensEnd = (cam) => Math.min(Math.sqrt(foldR2(cam)) * (1 - 1e-9), 1e6);
+
+// Where the tangential terms fold the image inside the radial fold, as _hidden_folds
+// of pix2geo.camera, which explains the math. {scale, limit} has the largest c0 up to
+// each radius r, at the index atan(r) * scale. Null for a lens with no such fold.
+const hidden = new WeakMap();
+export function hiddenFolds(cam) {
+  if (!hidden.has(cam.dist)) hidden.set(cam.dist, findHiddenFolds(cam));
+  return hidden.get(cam.dist);
+}
+
+function findHiddenFolds(cam) {
+  const [k1, k2, p1, p2, k3, k4, k5, k6] = cam.dist;
+  const p = Math.hypot(p1, p2);
+  if (p === 0) return null;
+
+  const n = 2048;
+  const scale = (n - 1) / Math.atan(lensEnd(cam));
+  const limit = new Float64Array(n).fill(-2 * p);
+  let hides = false;
+  for (let i = 1; i < n; i++) {
+    const r = Math.tan(i / scale);
+    const s = r * r;
+    const den = 1 + s * (k4 + s * (k5 + s * k6));
+    const radial = (1 + s * (k1 + s * (k2 + s * k3))) / den;
+    const dNum = k1 + s * (2 * k2 + 3 * k3 * s);
+    const dDen = k4 + s * (2 * k5 + 3 * k6 * s);
+    const g = radial + 2 * s * (dNum - radial * dDen) / den;
+    const b = g + 3 * radial;
+    const disc = b * b - 16 * (g * radial - 4 * p * p * s);
+    const c0 = disc >= 0 ? (4 * p * p * s - g * radial) / (r * (b + Math.sqrt(disc))) : -2 * p;
+    limit[i] = c0 > limit[i - 1] ? c0 : limit[i - 1];
+    hides ||= limit[i] > -p && Math.max(c0, -p) < limit[i];
+  }
+  return hides ? { scale, limit } : null;
+}
+
+// True where the lens model is valid: from the center to the first fold. `d` is the
+// result of distortJ at (x, y).
+function inLens(cam, x, y, d) {
+  if (!(x * x + y * y < foldR2(cam) && d.j11 * d.j22 - d.j12 * d.j12 > 0)) return false;
+  const folds = hiddenFolds(cam);
+  if (!folds) return true;
+  const r = Math.hypot(x, y);
+  const k = Math.min(Math.floor(Math.atan(r) * folds.scale), folds.limit.length - 1);
+  return cam.dist[3] * x + cam.dist[2] * y >= r * folds.limit[k];
+}
 
 // Points outside the valid area of the lens model give NaN.
 export function distort(cam, x, y) {
@@ -86,24 +132,63 @@ export function distort(cam, x, y) {
   return inLens(cam, x, y, d) ? [d.xd, d.yd] : [NaN, NaN];
 }
 
-// Invert the distortion with the same Newton steps as pix2geo.camera, so the page
-// and the server agree on each pixel. Points with no inverse in the valid area of
-// the lens model give NaN.
+// The undistorted radius where the inverse of a point at the distorted radius rd
+// starts. The distorted radius always grows up to the fold, so bisection finds it.
+// The tangential terms move a point by at most 3 |p| r^2. With this in the sum, the
+// start is not farther out than the solution. NaN when there is no solution.
+function startRadius(cam, rd) {
+  const [k1, k2, p1, p2, k3, k4, k5, k6] = cam.dist;
+  const p = 3 * Math.hypot(p1, p2);
+  const distorted = (r) => {
+    const s = r * r;
+    return r * (1 + s * (k1 + s * (k2 + s * k3))) / (1 + s * (k4 + s * (k5 + s * k6))) + p * s;
+  };
+  let a = 0;
+  let b = lensEnd(cam);
+  if (!(distorted(b) >= rd)) return NaN;
+  for (let i = 0; i < 40; i++) {
+    const mid = (a + b) / 2;
+    if (distorted(mid) < rd) a = mid;
+    else b = mid;
+  }
+  return a;
+}
+
+// Invert the distortion with Newton steps, as _undistort of pix2geo.camera. Points
+// with no inverse in the valid area of the lens model give NaN.
 export function undistort(cam, xd, yd) {
-  let x = xd;
-  let y = yd;
-  for (let i = 0; ; i++) {
-    const d = distortJ(cam, x, y);
+  const rd = Math.hypot(xd, yd);
+  const scale = rd > 0 ? startRadius(cam, rd) / rd : 1;
+  if (!Number.isFinite(scale)) return [NaN, NaN];
+
+  // The best point so far, its error, and the step from it to the next point.
+  let x = xd * scale;
+  let y = yd * scale;
+  let err = Infinity;
+  let sx = 0;
+  let sy = 0;
+  const steps = hiddenFolds(cam) ? 40 : 20;
+  for (let i = 0; i <= steps && err > 1e-14; i++) {
+    const xt = x - sx;
+    const yt = y - sy;
+    const d = distortJ(cam, xt, yt);
     const ex = d.xd - xd;
     const ey = d.yd - yd;
-    if (Math.abs(ex) + Math.abs(ey) < 1e-13 || i === 20) {
-      return inLens(cam, x, y, d) && Math.hypot(ex, ey) < 1e-9 ? [x, y] : [NaN, NaN];
+    const e = Math.hypot(ex, ey);
+    if (e < err && inLens(cam, xt, yt, d)) {
+      const det = d.j11 * d.j22 - d.j12 * d.j12;
+      x = xt;
+      y = yt;
+      err = e;
+      sx = (d.j22 * ex - d.j12 * ey) / det;
+      sy = (d.j11 * ey - d.j12 * ex) / det;
+    } else {
+      // The step went too far.
+      sx *= 0.5;
+      sy *= 0.5;
     }
-    let det = d.j11 * d.j22 - d.j12 * d.j12;
-    if (Math.abs(det) < 1e-12) det = 1e-12;
-    x -= (d.j22 * ex - d.j12 * ey) / det;
-    y -= (d.j11 * ey - d.j12 * ex) / det;
   }
+  return err <= 1e-9 * Math.max(rd, 1) ? [x, y] : [NaN, NaN];
 }
 
 // Pixel to undistorted normalized image coordinates.
@@ -119,28 +204,32 @@ export function normalizedToPixel(cam, x, y) {
   return [cam.fx * xd + cam.skew * yd + cam.cx, cam.fy * yd + cam.cy];
 }
 
-// A pixel [u, v] and its normalized coordinates [x, y], as [u, v, x, y]. A pixel
-// outside the lens area moves toward the principal point, to the edge of the area.
-export function clampToLens(cam, u, v) {
-  const n = pixelToNormalized(cam, u, v);
-  if (Number.isFinite(n[0])) return [u, v, ...n];
-
-  let inside = [cam.cx, cam.cy, 0, 0];
+// The last pixel in the lens area on the line from the pixel (ua, va) in the area to
+// the pixel (ub, vb) outside it, as [u, v, x, y] with its normalized coordinates.
+function lensEdge(cam, ua, va, ub, vb) {
+  let inside = [ua, va, ...pixelToNormalized(cam, ua, va)];
   let a = 0;
   let b = 1;
   for (let i = 0; i < 20; i++) {
     const t = (a + b) / 2;
-    const pu = cam.cx + t * (u - cam.cx);
-    const pv = cam.cy + t * (v - cam.cy);
-    const p = pixelToNormalized(cam, pu, pv);
+    const u = ua + t * (ub - ua);
+    const v = va + t * (vb - va);
+    const p = pixelToNormalized(cam, u, v);
     if (Number.isFinite(p[0])) {
       a = t;
-      inside = [pu, pv, ...p];
+      inside = [u, v, ...p];
     } else {
       b = t;
     }
   }
   return inside;
+}
+
+// A pixel [u, v] and its normalized coordinates [x, y], as [u, v, x, y]. A pixel
+// outside the lens area moves toward the principal point, to the edge of the area.
+export function clampToLens(cam, u, v) {
+  const n = pixelToNormalized(cam, u, v);
+  return Number.isFinite(n[0]) ? [u, v, ...n] : lensEdge(cam, cam.cx, cam.cy, u, v);
 }
 
 // A direction in the scene frame to a pixel. `axes` holds the camera x, y and
@@ -160,18 +249,31 @@ export function directionToPixel(cam, axes, d) {
 // inside the rectangle, its edge takes the place of the rectangle edge.
 export function normalizedBox(cam, u0, v0, u1, v1, n = 32) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  const add = (u, v) => {
-    const [, , x, y] = clampToLens(cam, u, v);
+  const add = ([, , x, y]) => {
     x0 = Math.min(x0, x); x1 = Math.max(x1, x);
     y0 = Math.min(y0, y); y1 = Math.max(y1, y);
   };
-  for (let i = 0; i <= n; i++) {
-    const t = i / n;
-    add(u0 + (u1 - u0) * t, v0);
-    add(u0 + (u1 - u0) * t, v1);
-    add(u0, v0 + (v1 - v0) * t);
-    add(u1, v0 + (v1 - v0) * t);
-  }
+  const side = (ua, va, ub, vb) => {
+    let last = null;
+    for (let i = 0; i <= n; i++) {
+      const u = ua + (ub - ua) * i / n;
+      const v = va + (vb - va) * i / n;
+      const p = clampToLens(cam, u, v);
+      const pixel = [u, v];
+      const inside = p[0] === u && p[1] === v;
+      add(p);
+
+      // The corner where the edge of the lens area crosses this side.
+      if (last && last.inside !== inside) {
+        add(inside ? lensEdge(cam, ...pixel, ...last.pixel) : lensEdge(cam, ...last.pixel, ...pixel));
+      }
+      last = { pixel, inside };
+    }
+  };
+  side(u0, v0, u1, v0);
+  side(u0, v1, u1, v1);
+  side(u0, v0, u0, v1);
+  side(u1, v0, u1, v1);
   if (!Number.isFinite(x0)) return null;
   const mx = 0.01 * (x1 - x0) + 1e-6;
   const my = 0.01 * (y1 - y0) + 1e-6;

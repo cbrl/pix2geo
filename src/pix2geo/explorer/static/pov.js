@@ -10,7 +10,7 @@
 import * as THREE from 'three';
 
 import { REMAP_FRAG, REMAP_VERT } from './shaders.js';
-import { boxProjection, directionToPixel, foldR2, hasDistortion, normalizedBox } from './camera.js';
+import { boxProjection, directionToPixel, foldR2, hasDistortion, hiddenFolds, normalizedBox } from './camera.js';
 import { clamp } from './util.js';
 
 const V3 = (a) => new THREE.Vector3(a[0], a[1], a[2]);
@@ -31,6 +31,7 @@ export class PovView {
     this.cam = null;
     this.state = null;
     this.horizon = [];
+    this.folds = null;
     this.mode = null;
 
     // The camera of the pinhole pass. Its matrices come from the pose.
@@ -56,6 +57,8 @@ export class PovView {
         uDist: { value: new Array(8).fill(0) },
         uHasDist: { value: 0 },
         uFoldR2: { value: 0 },
+        uFoldLimit: { value: null },
+        uFoldScale: { value: 0 },
         uSize: { value: new THREE.Vector2(1, 1) },
         uUp: { value: new THREE.Vector3(0, -1, 0) },
         uSinDip: { value: 0 },
@@ -238,6 +241,7 @@ export class PovView {
       u.uDist.value = cam.dist;
       u.uHasDist.value = hasDistortion(cam) ? 1 : 0;
       u.uFoldR2.value = Math.min(foldR2(cam), 1e30);  // a finite float32
+      this.setHiddenFolds(hiddenFolds(cam));
     }
     if (ready) {
       // The local up direction in the camera frame splits the sky from the ground.
@@ -247,6 +251,21 @@ export class PovView {
       u.uSinDip.value = Math.sin((this.state.dip * Math.PI) / 180);
     }
     renderer.render(this.quadScene, this.quadCamera);
+  }
+
+  // The table of hiddenFolds as a float texture for the shader, or null for none.
+  setHiddenFolds(folds) {
+    if (folds === this.folds) return;
+    this.folds = folds;
+    const u = this.remapMaterial.uniforms;
+    u.uFoldLimit.value?.dispose();
+    u.uFoldLimit.value = null;
+    u.uFoldScale.value = folds ? folds.scale : 0;
+    if (folds) {
+      const data = Float32Array.from(folds.limit);
+      u.uFoldLimit.value = new THREE.DataTexture(data, data.length, 1, THREE.RedFormat, THREE.FloatType);
+      u.uFoldLimit.value.needsUpdate = true;
+    }
   }
 
   // The horizon of the ellipsoid in the image: directions at the dip angle

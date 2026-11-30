@@ -201,8 +201,13 @@ def test_page_lens_model_matches_the_camera(tmp_path):
     rng = np.random.default_rng(3)
     scale = np.array([0.4, 0.2, 0.01, 0.01, 0.05, 0.2, 0.1, 0.02])
     dists = [(), (-0.3, 0, 0, 0), (-0.28, 0.09, 0, 0, -0.012), (0, 0, 0, 0, 0, -0.9, 0, 0)]
+    # The tangential terms make a fold inside the radial fold.
+    dists += [
+        (-0.3801, 0.0202, 0.0014, -0.001, 0.0209),
+        (-0.3204, 0.0665, -0.0364, -0.0138, 0.0228, 0.1094, 0.0976, -0.0092),
+    ]
     dists += [tuple(d) for d in rng.uniform(-1, 1, (60, 8)) * scale]
-    cams = [CameraIntrinsics.from_fov(640, 480, hfov=100, dist=d) for d in dists]
+    cams = [CameraIntrinsics.from_fov(640, 480, hfov=h, dist=d) for d in dists for h in (100, 150)]
 
     # The pixels of a part of the view, and points far past the image edge.
     u0, v0, u1, v1 = part = (300.0, -0.5, 639.5, 300.0)
