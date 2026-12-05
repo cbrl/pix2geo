@@ -2,7 +2,17 @@ import numpy as np
 import pytest
 from affine import Affine
 
-from conftest import LAT0, LON0, UTM, hills, polar_terrain, utm_transform, write_geotiff
+from conftest import (
+    LAT0,
+    LON0,
+    UTM,
+    ecef_reference,
+    hills,
+    polar_terrain,
+    utm_terrain,
+    utm_transform,
+    write_geotiff,
+)
 from pix2geo import ConstantGeoid, HeightPyramid, RasterGeoid, Terrain
 
 
@@ -229,3 +239,30 @@ def test_cylindrical_raster_at_a_pole_uses_the_lonlat_lattice():
     h = np.full((100, 100), 10.0, np.float32)
     t = Terrain.from_array(h, Affine(1000, 0, 0, 0, -1000, 7314540), "EPSG:6933")
     assert t._lattice_pole(np.array([80.0, 89.9])) == 0
+
+
+@pytest.mark.parametrize("make", ["wgs84", "utm", "pole", "near_pole", "antimeridian", "global"])
+def test_bounding_sphere_holds_the_terrain(make, hills_terrain):
+    def wgs84(rows, cols, res, west, north):
+        h = np.random.default_rng(1).uniform(-400, 8000, (rows, cols)).astype(np.float32)
+        return Terrain.from_array(h, Affine(res, 0, west, 0, -res, north))
+
+    ter = {
+        "wgs84": lambda: hills_terrain,
+        "utm": lambda: utm_terrain(300),
+        "pole": lambda: polar_terrain(200),
+        "near_pole": lambda: polar_terrain(200, spacing=1000.0, center=(150e3, -60e3)),
+        "antimeridian": lambda: wgs84(200, 300, 0.01, 178.5, -10.0),
+        "global": lambda: wgs84(180, 360, 1.0, -180.0, 90.0),
+    }[make]()
+    center, radius = ter.bounding_sphere()
+
+    # Random points over the raster and its corners, at the lowest and highest terrain.
+    rng = np.random.default_rng(2)
+    rows, cols = ter.shape
+    gx = np.r_[rng.uniform(0, cols - 1, 20000), 0, 0, cols - 1, cols - 1]
+    gy = np.r_[rng.uniform(0, rows - 1, 20000), 0, rows - 1, 0, rows - 1]
+    lon, lat = ter.grid_to_lonlat(gx, gy)
+    points = np.stack([ecef_reference(lat, lon, h) for h in (ter.h_min, ter.h_max)])
+    far = np.linalg.norm(points - center, axis=-1).max()
+    assert far <= radius < 1.05 * far

@@ -64,6 +64,8 @@ CUPY_MATH = cast(
         cos=cp.cos,
         atan2=cp.arctan2,
         degrees=cp.degrees,
+        floor=cp.floor,
+        ceil=cp.ceil,
         isfinite=cp.isfinite,
     ),
 )

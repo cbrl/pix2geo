@@ -14,6 +14,7 @@ from pix2geo import (
     CameraIntrinsics,
     CameraPose,
     Geolocator,
+    RayStatus,
     Terrain,
     available_backends,
     ray_ellipsoid_intersection,
@@ -90,8 +91,8 @@ def test_backends_agree_on_projected_terrain(backends):
         )
 
 
-def test_quadtree_prunes_cell_tests():
-    # Build the kernels with a decorator that counts the calls of each function.
+def counting_backend():
+    """A Python backend, and a counter of the calls of each kernel function."""
     calls = Counter()
 
     def counting(func):
@@ -109,6 +110,10 @@ def test_quadtree_prunes_cell_tests():
         def _trace_rays(self, terrain, orig, dirs, limits):
             return _kernel.run_cpu_kernel(counted.trace_rays, terrain, orig, dirs, limits)
 
+    return CountingBackend(), calls
+
+
+def test_quadtree_prunes_cell_tests():
     # Flat terrain at 100 m with one 2000 m post in a corner. The post makes the
     # height band 2 km thick, so the shallow ray crosses about 200 cells in the band.
     n, res = 1000, 1.0 / 1000
@@ -118,7 +123,8 @@ def test_quadtree_prunes_cell_tests():
     pose = CameraPose.from_euler(LAT0, LON0, 1500.0, yaw=45, pitch=-5, roll=0)
     origin = ecef_reference(LAT0, LON0, 1500.0)
     d = pose.rays_to_ecef(np.array([0.0, 0.0, 1.0]))
-    out = Geolocator(ter, backend=CountingBackend()).rays_to_geo(origin, d)
+    backend, calls = counting_backend()
+    out = Geolocator(ter, backend=backend).rays_to_geo(origin, d)
     assert bool(out.hit)
     assert float(out.alt) == pytest.approx(100.0, abs=0.01)
 
@@ -126,6 +132,114 @@ def test_quadtree_prunes_cell_tests():
     # near the hit get the exact test.
     assert calls["trace_segment"] > 25
     assert 0 < calls["bilinear_hit"] < 20
+
+
+def test_walk_matches_a_test_of_each_cell():
+    # Rough terrain with holes. The reference tests each cell, with no quadtree.
+    rng = np.random.default_rng(4)
+    rows, cols = 13, 21
+    h = rng.uniform(0, 10, (rows + 1, cols + 1)).astype(np.float32)
+    h[rng.uniform(size=h.shape) < 0.08] = np.nan
+    ter = Terrain.from_array(h, Affine(1e-3, 0, LON0, 0, -1e-3, LAT0))
+    pyr = ter.pyramid
+    stack = np.empty((_kernel.stack_size(pyr.num_levels), 3), np.int64)
+
+    def reference(x0, y0, z0, x1, y1, z1, curve):
+        first = (2.0, _kernel.S_CONTINUE)
+        dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+        for i, j in np.ndindex(rows, cols):
+            ta, tb = kernels.clip_slab(x0, dx, j, j + 1, 0.0, 1.0)
+            ta, tb = kernels.clip_slab(y0, dy, i, i + 1, ta, tb)
+            if ta > tb or np.isnan(h[i : i + 2, j : j + 2]).any():
+                continue
+            t = kernels.bilinear_hit(h, i, j, x0 - j, y0 - i, z0, dx, dy, dz, curve, ta, tb)
+            if t >= 0.0:
+                first = min(first, (t, _kernel.S_HIT))
+            elif t == _kernel.BELOW:
+                first = min(first, (ta, _kernel.S_HOLE))
+        return first
+
+    states = Counter()
+    for n in range(3000):
+        # Short, long and vertical segments. Some ends are outside the raster, and
+        # half of the segments have their ends on the borders of the cells.
+        size = rng.choice([0.0, 0.7, 3.0, 25.0])
+        a = rng.uniform(-1, [cols + 1, rows + 1])
+        b = a + rng.uniform(-size, size, 2)
+        if n % 2:
+            a, b = np.round(a), np.round(b)
+            # Skip a segment that runs exactly along a border. If one side is a hole
+            # there, the walk can test a later cell before an earlier one.
+            if (a[0] == b[0]) != (a[1] == b[1]):
+                continue
+        if (np.maximum(a, b) < 0).any() or (np.minimum(a, b) > [cols, rows]).any():
+            continue
+        z0, z1 = rng.uniform(4, 16), rng.uniform(-4, 12)
+        curve = rng.choice([0.0, 3.0])
+        t_ref, state_ref = reference(*a, z0, *b, z1, curve)
+        row0, col0 = int(a[1]), int(a[0])
+        t, state = kernels.trace_segment(
+            h, pyr.data, pyr.offsets, pyr.shapes, row0, col0,
+            a[0] - col0, a[1] - row0, z0, b[0] - col0, b[1] - row0, z1, curve, stack,
+        )  # fmt: skip
+        states[state] += 1
+        assert (state == _kernel.S_HIT) == (state_ref == _kernel.S_HIT)
+        assert (state == _kernel.S_CONTINUE) == (state_ref == _kernel.S_CONTINUE)
+        if state != _kernel.S_CONTINUE:
+            assert t == pytest.approx(t_ref, abs=1e-9)
+    assert min(states[_kernel.S_HIT], states[_kernel.S_CONTINUE], states[_kernel.S_HOLE]) > 100
+
+
+def test_walk_starts_near_the_segment():
+    # A vertical ray above one cell of a raster with 12 quadtree levels. The walk
+    # tests only this cell, with one slab test for each grid axis.
+    n, res = 2049, 1.0 / 3600
+    ter = Terrain.from_array(
+        np.zeros((n, n), np.float32),
+        Affine(res, 0, LON0 - (n // 2 + 0.7) * res, 0, -res, LAT0 + (n // 2 + 0.7) * res),
+    )
+    assert ter.pyramid.num_levels == 12
+    backend, calls = counting_backend()
+    down = CameraPose.from_euler(LAT0, LON0, 100.0, yaw=0, pitch=-90, roll=0)
+    ray = down.rays_to_ecef(np.array([0.0, 0.0, 1.0]))
+    out = Geolocator(ter, backend=backend).rays_to_geo(ecef_reference(LAT0, LON0, 100.0), ray)
+    assert float(out.range) == pytest.approx(100.0, abs=1e-6)
+    assert calls["trace_segment"] == 1
+    assert calls["clip_slab"] == 2
+
+
+@pytest.mark.parametrize(
+    ("lat", "alt", "pitch", "yaw", "expected"),
+    [
+        (LAT0, 900.0, 0, 0, RayStatus.OUTSIDE),  # it leaves the DEM below the high post
+        (LAT0 - 0.5, 900.0, 0, 0, RayStatus.OUTSIDE),  # it goes across the DEM
+        (LAT0 - 0.5, 900.0, 0, 90, RayStatus.OUTSIDE),  # it goes past the DEM
+        (LAT0 - 0.5, -200.0, -30, 0, RayStatus.OUTSIDE),  # it goes through the earth
+        (LAT0, -20000.0, 80, 0, RayStatus.UNDERGROUND),
+        (LAT0, -20000.0, -80, 0, RayStatus.UNDERGROUND),
+    ],
+)
+def test_rays_are_clipped_to_the_terrain(lat, alt, pitch, yaw, expected):
+    # A flat DEM about 11 km wide with one post at 5000 m. In its height band, a
+    # horizontal ray is more than 200 km long.
+    n = 400
+    h = np.full((n, n), 500.0, np.float32)
+    h[0, 0] = 5000.0
+    half = n / 7200
+    ter = Terrain.from_array(h, Affine(1 / 3600, 0, LON0 - half, 0, -1 / 3600, LAT0 + half))
+    backend, calls = counting_backend()
+    geo = Geolocator(ter, backend=backend)
+    pose = CameraPose.from_euler(lat, LON0, alt, yaw=yaw, pitch=pitch, roll=0)
+    ray = pose.rays_to_ecef(np.array([0.0, 0.0, 1.0]))
+    out = geo.rays_to_geo(ecef_reference(lat, LON0, alt), ray)
+    assert RayStatus(int(out.status)) is expected
+
+    # At most one point for each 500 m of the largest sphere, plus the start. A camera
+    # outside the DEM and below its lowest post gives a larger sphere.
+    _, radius = ter.bounding_sphere()
+    if alt < 500.0:
+        radius += 60e3
+    assert calls["ecef_to_grid"] <= 2 * radius / 500 + 2
 
 
 def test_numba_cache_works_in_a_new_process(tmp_path):

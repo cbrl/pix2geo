@@ -13,7 +13,7 @@ from numpy.typing import NDArray
 from pyproj import CRS, Transformer
 
 from . import _raster
-from ._geodesy import polar_plane, polar_plane_inverse, wrap_lon
+from ._geodesy import WGS84_A, geodetic_to_ecef, polar_plane, polar_plane_inverse, wrap_lon
 from ._interp import bilinear_sample, upsample_bilinear
 from ._typing import (
     ArrayLike,
@@ -141,6 +141,7 @@ class Terrain:
         self.h_max = float(finite.max())
         self.pyramid = HeightPyramid(h)
         self._grid_mapping: GridMapping | None = None
+        self._bounding_sphere: tuple[FloatArray, float] | None = None
 
         # Device copies of the arrays, filled on demand by GPU backends.
         self._device_cache: dict[str, Any] = {}
@@ -368,6 +369,17 @@ class Terrain:
 
         return self._grid_mapping
 
+    def bounding_sphere(self) -> tuple[FloatArray, float]:
+        """The ECEF center and the radius (m) of a sphere that holds the terrain.
+
+        It holds each point over the raster between ``h_min`` and ``h_max``. The
+        kernels clip the rays to it. It is not the smallest possible sphere.
+        """
+        if self._bounding_sphere is None:
+            self._bounding_sphere = self._find_bounding_sphere()
+
+        return self._bounding_sphere
+
     def __repr__(self) -> str:
         return (
             f"Terrain(shape={self.shape}, crs={self.crs.to_string()!r}, "
@@ -384,6 +396,33 @@ class Terrain:
         unused = np.zeros((2, 2))
 
         return make_grid_params(affine, self._lon_center), unused, unused
+
+    def _find_bounding_sphere(self) -> tuple[FloatArray, float]:
+        # Sample the raster on a coarse grid, one pixel beyond the outer posts.
+        # The extra pixel covers the error of the lookup tables.
+        rows, cols = self.shape
+        x, y = np.meshgrid(np.linspace(-1, cols, 65), np.linspace(-1, rows, 65))
+        lon, lat = self.grid_to_lonlat(x, y)
+
+        # A sphere around the earth is always valid. It is the result for a very
+        # large raster, and for one with points outside its projection.
+        earth = np.zeros(3), WGS84_A + max(self.h_max, 0.0)
+        if not (np.isfinite(lon).all() and np.isfinite(lat).all()):
+            return earth
+
+        # The samples at the lowest and at the highest terrain. The distance from
+        # a fixed point is largest at one of these heights.
+        p = np.stack([geodetic_to_ecef(lat, lon, h) for h in (self.h_min, self.h_max)])
+        center = 0.5 * (p.min(axis=(0, 1, 2)) + p.max(axis=(0, 1, 2)))
+        radius = float(np.linalg.norm(p - center, axis=-1).max())
+
+        # From a sample, each other point is at most half a step away along both
+        # grid axes. The factor covers the curvature of a step.
+        for axis in (1, 2):
+            step = np.linalg.norm(np.diff(p, axis=axis), axis=-1).max()
+            radius += 0.5 * 1.01 * float(step)
+
+        return (center, radius) if radius < earth[1] else earth
 
     def _pole_position(self, pole: int) -> tuple[float, float] | None:
         """Grid coordinates of the north (1) or south (-1) pole.

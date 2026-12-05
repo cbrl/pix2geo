@@ -165,19 +165,22 @@ that dataset, so the loader does not close it.
 1. The intrinsics turn each pixel into a unit ray in the camera frame. The pose rotates the ray
   into ECEF.
 2. The kernel clips each ray to the height band of the DEM with two ray / ellipsoid intersections.
-  Empty space above the terrain costs nothing, even from orbit.
+  It also clips the ray to a sphere around the DEM. Empty space above the terrain and around the
+  DEM costs nothing, even from orbit.
 3. The kernel cuts the clipped ray into segments of at most `max_segment_length` (500 m by
   default). For each segment end, it converts ECEF to geodetic (Bowring's method, two iterations)
-  and then to grid coordinates `(column, row, height)`.
+  and then to grid coordinates `(column, row, height)`. Between the ends, the column and the row
+  are linear, and the height is a parabola that follows the curvature of the earth.
    - A WGS84 geographic raster (DTED, SRTM, Copernicus) maps with its exact affine transform.
    - A projected raster (UTM and others) maps through a lon/lat lookup table that pyproj fills. The
      table spacing is about 4 raster pixels. A raster at a pole uses a table in the plane of the
-     pole, because longitude has no value there.
+     pole, because longitude has no value there. The kernel cuts a segment that crosses the border
+     of the table, and uses only the inner part.
 4. For each grid-space segment, the kernel walks a max quadtree (i.e. maximum mipmap) of the DEM,
-  depth-first and near-to-far:
+  depth-first and near-to-far. The walk starts at the smallest nodes that hold the segment in a
+  block of at most 2 x 2 nodes, not at the root:
    - A slab test clips the segment to the node footprint.
-   - If the lowest point of the clipped segment is above the node maximum, the kernel skips the
-     whole node.
+   - If the clipped segment stays above the node maximum, the kernel skips the whole node.
    - At a leaf cell, the kernel solves the exact segment / bilinear-patch intersection. This is a
      quadratic equation in the segment parameter.
    - The near-to-far order makes the first leaf hit the nearest hit, so the ray stops there.
@@ -214,10 +217,11 @@ segment. The geodetic math stays float64, as ECEF coordinates in float32 have po
 
 ## Accuracy
 
-- Straight segments in grid space approximate the slightly curved image of a straight ECEF line.
-  The height error is at most `L^2 / (8 R)`, which comes out to 5 mm for `L = 500 m`. The range
-  error is the height error divided by the sine of the grazing angle. Make `max_segment_length`
-  smaller for very shallow rays.
+- Segments in grid space approximate the slightly curved image of a straight ECEF line. The
+  height is a parabola, which leaves an error of less than 0.1 mm for the default segment length
+  `L = 500 m`. The horizontal position is linear, with an error of about `L^2 / (8 R)`, or 5 mm.
+  It has an effect only on a slope. Make `max_segment_length` smaller for a smaller error. Against
+  segments of 20 m, the median range error in ten random scenes is at most 1 mm.
 - The geodetic conversion (Bowring's method, in the kernel and on the host) is within 1e-10 degrees
   and 1 µm in height of the exact coordinates, from 500 m below the surface to 1000 km above it
   (tested).

@@ -6,10 +6,11 @@ Pipeline
 2. The camera pose rotates the ray into ECEF. The ray starts at the camera
    ECEF position.
 3. The backend kernel clips each ray to the height band of the terrain
-   (``h_min`` to ``h_max``) and cuts it into segments of at most
-   ``max_segment_length`` meters. It finds the first intersection with the
-   bilinear terrain surface, and converts the hit point to latitude,
-   longitude, and height. See :mod:`pix2geo.backends._kernel`.
+   (``h_min`` to ``h_max``) and to a sphere around the terrain. It cuts the
+   rest into segments of at most ``max_segment_length`` meters. It finds the
+   first intersection with the bilinear terrain surface, and converts the hit
+   point to latitude, longitude, and height. See
+   :mod:`pix2geo.backends._kernel`.
 4. Rays that miss can hit a fallback ellipsoid instead.
 """
 
@@ -113,7 +114,8 @@ class Geolocator:
         ``"auto"``, ``"numba"``, ``"cupy"``, ``"python"`` or a
         :class:`~pix2geo.backends.Backend` instance.
     max_segment_length:
-        The longest straight grid-space segment, in meters.
+        The longest grid-space segment, in meters. A segment is straight in the
+        horizontal plane, and its height follows the curvature of the earth.
     max_range:
         Optional largest slant range in meters. Rays that do not hit
         within this range miss.

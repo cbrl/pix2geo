@@ -6,11 +6,13 @@ from conftest import (
     BACKEND_ATOL,
     LAT0,
     LON0,
+    UTM,
     ecef_reference,
     geodetic_reference,
     hills,
     polar_terrain,
     utm_terrain,
+    utm_transform,
 )
 from pix2geo import (
     CameraIntrinsics,
@@ -57,6 +59,31 @@ def test_flat_terrain_matches_ellipsoid(backend_name):
     d = pose.rays_to_ecef(CAM.pixel_to_ray(uv[..., 0], uv[..., 1]))
     t_ref, _ = ray_ellipsoid_intersection(o, d, 500.0)
     np.testing.assert_allclose(res.range, t_ref, atol=0.05)
+
+
+@pytest.mark.parametrize("pitch", [-1.5, -5])
+def test_long_segments_follow_the_earth_curvature(backend_name, pitch):
+    # The terrain is the WGS84 ellipsoid, so the ray / ellipsoid intersection is
+    # exact. In the middle of a 2 km segment, a straight line between the heights
+    # of its ends is 8 cm too high. Here, this gives range errors of up to 24 cm.
+    # One high post makes the height band deep, so the segments are long.
+    n, res = 700, 1.0 / 3600
+    h = np.zeros((n, n), np.float32)
+    h[0, 0] = 1000.0
+    ter = Terrain.from_array(h, Affine(res, 0, LON0 - n * res / 2, 0, -res, LAT0 + n * res / 2))
+    geo = Geolocator(ter, backend=backend_name, max_segment_length=2000.0)
+    rng = np.random.default_rng(8)
+    alt = rng.uniform(50.0, 200.0, 60)
+    o = ecef_reference(LAT0, LON0, alt)
+    poses = [
+        CameraPose.from_euler(LAT0, LON0, 0.0, yaw=yaw, pitch=pitch, roll=0)
+        for yaw in rng.uniform(0, 360, 60)
+    ]
+    d = np.array([pose.rays_to_ecef([0.0, 0.0, 1.0]) for pose in poses])
+    res = geo.rays_to_geo(o, d)
+    t_ref, _ = ray_ellipsoid_intersection(o, d, 0.0)
+    assert res.hit.all()
+    np.testing.assert_allclose(res.range, t_ref, rtol=0, atol=5e-3)
 
 
 def test_matches_brute_force(hills_terrain, backend_name):
@@ -314,6 +341,46 @@ def test_occlusion_through_a_hole(backend_name):
         lat, lon, alt = geodetic_reference(o + distance * d)
         _, _, visible = geo.geo_to_pixel(CAM, pose, lat, lon, alt, check_occlusion=True)
         assert bool(visible) == seen
+
+
+@pytest.mark.parametrize(
+    ("crs", "n", "spacing"),
+    [
+        (UTM, 300, 30.0),
+        (UTM, 12, 4.0),  # 44 m wide, so both ends of each segment are outside the raster
+        ("EPSG:3031", 300, 30.0),  # the south pole is in the center
+    ],
+)
+def test_terrain_near_the_edge_of_a_projected_raster(backend_name, crs, n, spacing):
+    # A flat DEM at 900 m. One high post makes the height band deep, so the
+    # segments are long.
+    h = np.full((n, n), 900.0, np.float32)
+    h[0, 0] = 2500.0
+    half = n * spacing / 2
+    polar = Affine(spacing, 0, -half, 0, -spacing, half)
+    ter = Terrain.from_array(h, utm_transform(n, n, spacing) if crs == UTM else polar, crs)
+    geo = Geolocator(ter, backend=backend_name)
+
+    # Points on the ground from 0.1 to 40 posts inside each edge. The cameras are 3 to
+    # 7 km outside the same edge.
+    rng = np.random.default_rng(12)
+    m = 400
+    inside = np.minimum(np.geomspace(0.1, 40.0, m), (n - 1) / 2)
+    along = rng.uniform(0.2, 0.8, m) * (n - 1)
+    outside = -rng.uniform(3000.0, 7000.0, m) / spacing
+    for flip in (False, True):
+        for swap in (False, True):
+            ends = []
+            for across, height in ((inside, 900.0), (outside, 2400.0)):
+                p = n - 1 - across if flip else across
+                x, y = (along, p) if swap else (p, along)
+                lon, lat = ter.grid_to_lonlat(x, y)
+                ends.append(ecef_reference(lat, lon, height))
+            target, camera = ends
+            res = geo.rays_to_geo(camera, target - camera)
+            assert (res.status == RayStatus.HIT).all()
+            distance = np.linalg.norm(target - camera, axis=-1)
+            np.testing.assert_allclose(res.range, distance, rtol=0, atol=0.02)
 
 
 # ---- Lens model and polar rasters -------------------------------------------

@@ -114,9 +114,9 @@ class Backend:
         Ray ``r`` is ``orig[r] + t * dirs[r]`` for ``t >= 0``, with unit
         directions ``dirs`` of shape ``(n, 3)``. ``orig`` has the shape
         ``(n, 3)``, or ``(1, 3)`` for one origin for all the rays. The kernel
-        clips each ray to the height band of the terrain and to ``max_range``.
-        It cuts the rest into equal segments of at most ``max_segment_length``
-        meters.
+        clips each ray to the height band of the terrain, to a sphere around
+        the terrain, and to ``max_range``. It cuts the rest into equal segments
+        of at most ``max_segment_length`` meters.
 
         Returns a ``(5, n)`` array:
 

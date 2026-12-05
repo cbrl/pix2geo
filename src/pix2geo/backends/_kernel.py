@@ -13,18 +13,22 @@ given ``jit`` decorator, so all the backends run the same algorithm:
 Algorithm
 ---------
 Each ray is a straight line in ECEF. The kernel clips it to the height band of
-the terrain (two ray / ellipsoid intersections) and cuts the rest into equal
-segments (see :func:`make_ray_limits`). For each segment, the kernel:
+the terrain (two ray / ellipsoid intersections) and to a sphere around the
+terrain. It cuts the rest into equal segments (see :func:`make_ray_limits`). For
+each segment, the kernel:
 
 1. Converts the segment end point from ECEF to geodetic coordinates
    (Bowring's method, two iterations), then to raster grid coordinates
    ``(x, y)``. The third grid coordinate ``z`` is the ellipsoidal height.
+   Between the ends, ``x`` and ``y`` are linear. ``z`` is a parabola, because
+   the earth curves away from the straight ray.
 2. Walks the max quadtree (:class:`~pix2geo.quadtree.HeightPyramid`) for the
-   grid-space segment, depth-first and near-to-far:
+   grid-space segment, depth-first and near-to-far. The walk starts at the
+   smallest nodes that hold the segment in a block of at most 2 x 2 nodes:
 
    a. Clip the segment against the node footprint (slab test).
-   b. Skip the node when the lowest point of the clipped segment is above
-      the node maximum. This rejects large empty areas in one step.
+   b. Skip the node when the clipped segment stays above the node maximum.
+      This rejects large empty areas in one step.
    c. At a leaf cell, solve the exact segment / bilinear-patch
       intersection. This is a quadratic equation in the segment parameter.
 
@@ -53,7 +57,8 @@ Grid mapping
 * ``params[P_MODE]``: ``MODE_AFFINE`` when ``(u, v)`` are grid coordinates.
   ``MODE_LUT`` when ``(u, v)`` address the lookup tables ``lut_x`` and
   ``lut_y``, which hold grid coordinates on a regular lon/lat lattice (for
-  projected CRSs).
+  projected CRSs). The tables end a little beyond the raster. The kernel cuts a
+  segment that crosses their border, and walks only the inner part.
 * ``params[P_POLE]``: 0 when the lookup table lattice is regular in lon/lat. 1
   or -1 when it is regular in the polar plane of the north or south pole (see
   :func:`~pix2geo._geodesy.polar_plane`), which has no singularity at the pole.
@@ -115,6 +120,10 @@ class KernelMath(Protocol):
 
     def degrees(self, x: float, /) -> float: ...
 
+    def floor(self, x: float, /) -> float: ...
+
+    def ceil(self, x: float, /) -> float: ...
+
     def isfinite(self, x: float, /) -> bool: ...
 
 
@@ -145,9 +154,12 @@ class Kernels(NamedTuple):
     clip_slab: Callable[..., tuple[float, float]]
     trace_segment: Callable[..., tuple[float, int]]
     ecef_to_geodetic: Callable[..., tuple[float, float, float]]
+    ecef_to_table: Callable[..., tuple[float, float, float]]
+    table_to_grid: Callable[..., tuple[float, float]]
     ecef_to_grid: Callable[..., tuple[float, float, float]]
+    cut_at_table: Callable[..., tuple[float, ...]]
     ellipsoid_hits: Callable[..., tuple[float, float]]
-    clip_to_band: Callable[..., tuple[float, float]]
+    clip_ray: Callable[..., tuple[float, float, float]]
     trace_one: Callable[..., tuple[float, int]]
     trace_ray: Callable[..., None]
     trace_rays: TraceRaysKernel
@@ -172,7 +184,9 @@ L_H_MIN = 0
 L_H_MAX = 1
 L_T_MAX = 2
 L_SEGMENT = 3
-N_LIMITS = 4
+L_CENTER = 4
+L_RADIUS = 7
+N_LIMITS = 8
 
 # Layout of the rows of the output array.
 O_T = 0
@@ -242,12 +256,19 @@ def make_ray_limits(
     * ``limits[L_T_MAX]``: the largest ray parameter (``max_range``), or
       infinity for no limit.
     * ``limits[L_SEGMENT]``: the longest segment (``max_segment_length``).
+    * ``limits[L_CENTER:L_CENTER + 3]``, ``limits[L_RADIUS]``: the sphere around
+      the terrain (:meth:`~pix2geo.terrain.Terrain.bounding_sphere`), with
+      :data:`BAND_MARGIN`. No point outside it is over the raster and in the
+      height band.
     """
+    center, radius = terrain.bounding_sphere()
     limits = np.empty(N_LIMITS)
     limits[L_H_MIN] = terrain.h_min - BAND_MARGIN
     limits[L_H_MAX] = terrain.h_max + BAND_MARGIN
     limits[L_T_MAX] = math.inf if max_range is None else max_range
     limits[L_SEGMENT] = max_segment_length
+    limits[L_CENTER : L_CENTER + 3] = center
+    limits[L_RADIUS] = radius + BAND_MARGIN
 
     return limits
 
@@ -255,8 +276,9 @@ def make_ray_limits(
 def stack_size(num_levels: int) -> int:
     """Traversal stack entries that a quadtree with ``num_levels`` levels needs.
 
-    Each pop pushes at most 4 children, so the depth-first stack never holds
-    more than ``3 * num_levels + 1`` nodes.
+    The walk starts with at most 4 nodes, or with the root. Each pop pushes at
+    most 4 children, so the depth-first stack never holds more than
+    ``3 * num_levels + 1`` nodes.
     """
     return 4 * num_levels + 4
 
@@ -300,13 +322,15 @@ def bilinear_hit(
     dx: float,
     dy: float,
     dz: float,
+    curve: float,
     ta: float,
     tb: float,
 ) -> float:
     # Smallest t in [ta, tb] where the segment (u0, v0, z0) + t (dx, dy, dz)
-    # goes through the bilinear patch of cell (i, j) from above. (u0, v0) is
-    # the segment start relative to the cell corner. Returns NO_HIT if there
-    # is none, and BELOW if the segment is already below the patch at ta.
+    # goes through the bilinear patch of cell (i, j) from above. The height of
+    # the segment is less than this line by curve t (1 - t). (u0, v0) is the
+    # segment start relative to the cell corner. Returns NO_HIT if there is
+    # none, and BELOW if the segment is already below the patch at ta.
 
     # The four corner posts of the cell.
     h00 = real(hgt[i, j])
@@ -329,9 +353,9 @@ def bilinear_hit(
 
     # The height of the segment above the patch is a quadratic in s = t - ta:
     # f(s) = z(s) - H(u(s), v(s)) = qa s^2 + qb s + fa
-    qa = -d * dx * dy
-    qb = dz - b * dx - c * dy - d * (ua * dy + va * dx)
-    fa = z0 - h00 + ta * dz - b * ua - c * va - d * ua * va
+    qa = curve - d * dx * dy
+    qb = dz - curve * (1.0 - 2.0 * ta) - b * dx - c * dy - d * (ua * dy + va * dx)
+    fa = z0 - h00 + ta * (dz - curve * (1.0 - ta)) - b * ua - c * va - d * ua * va
 
     if fa <= 0.0:
         # The segment is on or below the patch at ta. Only round-off can put a
@@ -349,7 +373,7 @@ def bilinear_hit(
     # Find the root of f where f falls. For fa > 0, it is the smallest
     # positive root.
     if qa == 0.0:
-        # f is linear: the patch is a plane, or the segment moves along one grid axis.
+        # f is linear: the terms of the earth curvature and of the patch cancel.
         if qb < 0.0:
             s = -fa / qb
             if s >= 0.0 and s <= length:
@@ -390,7 +414,7 @@ def clip_slab(
             tb = t1
     elif p0 < lo or p0 > hi:
         # The line is parallel to the slab and outside it.
-        return 1.0, 0.0
+        return ta + 1.0, ta
 
     return ta, tb
 
@@ -408,6 +432,7 @@ def trace_segment(
     x1: float,
     y1: float,
     z1: float,
+    curve: float,
     stack: NodeStack,
 ) -> tuple[float, int]:
     # Walk the grid-space segment from (x0, y0, z0) to (x1, y1, z1). Returns
@@ -415,6 +440,8 @@ def trace_segment(
     # the first hit, or S_OUTSIDE, S_HOLE or S_UNDERGROUND where the segment
     # is first known to be below the surface. A segment that stays above the
     # surface gives S_CONTINUE. The caller owns the stack.
+    # x and y are linear in t. The height is the parabola
+    # z0 + t (z1 - z0) - curve t (1 - t), with curve >= 0.
     # (x, y) are grid coordinates relative to the grid point (col0, row0).
     # An origin near the segment keeps them small, so float32 keeps its
     # precision on large rasters.
@@ -430,11 +457,33 @@ def trace_segment(
     near_i = 0 if dy >= 0.0 else 1
     near_j = 0 if dx >= 0.0 else 1
 
-    # Start at the root node, which covers the whole raster.
-    stack[0, 0] = shp.shape[0] - 1
-    stack[0, 1] = 0
-    stack[0, 2] = 0
-    sp = 1
+    # The cells that the segment can touch: the rows i0 to i1 and the columns j0
+    # to j1. A segment end on the border of two cells touches both.
+    i0 = min(max(index(math.ceil(min(y0, y1))) - 1 + row0, 0), rows - 1)
+    i1 = min(max(index(math.floor(max(y0, y1))) + row0, 0), rows - 1)
+    j0 = min(max(index(math.ceil(min(x0, x1))) - 1 + col0, 0), cols - 1)
+    j1 = min(max(index(math.floor(max(x0, x1))) + col0, 0), cols - 1)
+
+    # The lowest level where these cells are in at most 2 x 2 nodes. The root
+    # level has one node, so the loop always ends.
+    level = 0
+    while (i1 >> level) - (i0 >> level) > 1 or (j1 >> level) - (j0 >> level) > 1:
+        level += 1
+    i0 = i0 >> level
+    i1 = i1 >> level
+    j0 = j0 >> level
+    j1 = j1 >> level
+
+    # Start with these nodes, far-to-near, as for the children below. A start at
+    # the root would cost one step for each level above them.
+    sp = 0
+    for n in range(4):
+        if (n >= 2 or i0 != i1) and (n % 2 == 1 or j0 != j1):
+            stack[sp, 0] = level
+            stack[sp, 1] = i0 if (n >= 2) == (near_i == 0) else i1
+            stack[sp, 2] = j0 if (n % 2 == 1) == (near_j == 0) else j1
+            sp += 1
+
     while sp > 0:
         # Pop the next node: level k, row i, column j.
         sp -= 1
@@ -455,18 +504,19 @@ def trace_segment(
         if ta > tb:
             continue
 
-        # The lowest point of a straight segment is at one of its ends. Skip
-        # the node if that point is above the highest terrain in the node.
-        za = z0 + dz * ta
-        zb = z0 + dz * tb
-        zmin = za if za < zb else zb
+        # The height at both ends. Between them, the parabola is at most
+        # curve (tb - ta)^2 / 4 below the straight line. Skip the node if this
+        # lower limit is above the highest terrain in the node.
+        za = z0 + ta * (dz - curve * (1.0 - ta))
+        zb = z0 + tb * (dz - curve * (1.0 - tb))
+        zmin = (za if za < zb else zb) - 0.25 * curve * (tb - ta) * (tb - ta)
         if zmin > pyr[offs[k] + i * shp[k, 1] + j]:
             continue
 
         # A leaf is one cell: do the exact test on its bilinear patch. The
         # footprint corner (xlo, ylo) is the cell corner.
         if k == 0:
-            t = bilinear_hit(hgt, i, j, x0 - xlo, y0 - ylo, z0, dx, dy, dz, ta, tb)
+            t = bilinear_hit(hgt, i, j, x0 - xlo, y0 - ylo, z0, dx, dy, dz, curve, ta, tb)
             if t >= 0.0:
                 return t, S_HIT
             if t == BELOW:
@@ -552,15 +602,15 @@ def ecef_to_geodetic(
     return lat, lon, h
 
 
-def ecef_to_grid(
+def ecef_to_table(
     x: float,
     y: float,
     z: float,
     params: GridParams,
-    lut_x: GridLut,
-    lut_y: GridLut,
 ) -> tuple[float, float, float]:
-    # ECEF point to grid coordinates (x, y) and ellipsoidal height.
+    # ECEF point to the fractional indices (u, v) of the lookup tables and the
+    # ellipsoidal height. In affine mode, (u, v) are the grid coordinates. They
+    # are exact for each point, also far outside the raster and the tables.
 
     lat, lon, h = ecef_to_geodetic(x, y, z, params[P_A], params[P_B], params[P_E2], params[P_EP2])
 
@@ -582,22 +632,35 @@ def ecef_to_grid(
         if c == c:  # not NaN: wrap longitude to within 180 deg of c
             p1 = c + (p1 - c + 180.0) % 360.0 - 180.0
 
-    # The affine map to (u, v). In affine mode, (u, v) are the grid coordinates.
+    # The affine map to (u, v).
     u = params[P_AFFINE] * p1 + params[P_AFFINE + 1] * p2 + params[P_AFFINE + 2]
     v = params[P_AFFINE + 3] * p1 + params[P_AFFINE + 4] * p2 + params[P_AFFINE + 5]
-    if params[P_MODE] == MODE_AFFINE:
-        return u, v, h
 
-    # In LUT mode, (u, v) are fractional table indices. Points outside the
-    # tables have no grid coordinates.
+    return u, v, h
+
+
+def table_to_grid(
+    u: float,
+    v: float,
+    params: GridParams,
+    lut_x: GridLut,
+    lut_y: GridLut,
+) -> tuple[float, float]:
+    # The (u, v) of ecef_to_table to grid coordinates (x, y).
+    if params[P_MODE] == MODE_AFFINE:
+        return u, v
+
+    # A point more than one cell outside the tables has no grid coordinates.
+    # Closer points use the cell at the border. They come from a segment that
+    # ends at the border, where round-off can put them a little outside.
     rows = lut_x.shape[0]
     cols = lut_x.shape[1]
-    if not (u >= 0.0 and u <= cols - 1 and v >= 0.0 and v <= rows - 1):
-        return math.nan, math.nan, h
+    if not (u >= -1.0 and u <= cols and v >= -1.0 and v <= rows):
+        return math.nan, math.nan
 
     # The table cell (i, j) that holds (u, v), and the position in it.
-    j = min(int(u), cols - 2)
-    i = min(int(v), rows - 2)
+    j = max(min(int(u), cols - 2), 0)
+    i = max(min(int(v), rows - 2), 0)
     fu = u - j
     fv = v - i
 
@@ -609,7 +672,63 @@ def ecef_to_grid(
     bottom = lut_y[i + 1, j] * (1.0 - fu) + lut_y[i + 1, j + 1] * fu
     gy = top * (1.0 - fv) + bottom * fv
 
+    return gx, gy
+
+
+def ecef_to_grid(
+    x: float,
+    y: float,
+    z: float,
+    params: GridParams,
+    lut_x: GridLut,
+    lut_y: GridLut,
+) -> tuple[float, float, float]:
+    # ECEF point to grid coordinates (x, y) and ellipsoidal height.
+    u, v, h = ecef_to_table(x, y, z, params)
+    gx, gy = table_to_grid(u, v, params, lut_x, lut_y)
+
     return gx, gy, h
+
+
+def cut_at_table(
+    ox: float,
+    oy: float,
+    oz: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    ta: float,
+    tb: float,
+    au: float,
+    av: float,
+    bu: float,
+    bv: float,
+    params: GridParams,
+    lut_x: GridLut,
+    lut_y: GridLut,
+) -> tuple[float, float, float, float, float, float, float, float]:
+    # The part of a segment of the ray (ox, oy, oz) + t (dx, dy, dz) that is inside
+    # the lookup tables. The segment goes from ta to tb, where its table
+    # coordinates are (au, av) and (bu, bv). Returns the ray parameter and the
+    # grid coordinates (x, y, z) of the start, then the same for the end. The
+    # coordinates are NaN when the segment misses the tables.
+
+    # (u, v) is almost linear along the segment, so clip it to the table size.
+    zero = np.float64(0.0)
+    last_u = np.float64(lut_x.shape[1] - 1)
+    last_v = np.float64(lut_x.shape[0] - 1)
+    s0, s1 = clip_slab(au, bu - au, zero, last_u, zero, np.float64(1.0))
+    s0, s1 = clip_slab(av, bv - av, zero, last_v, s0, s1)
+    if s0 > s1:
+        return ta, math.nan, math.nan, math.nan, tb, math.nan, math.nan, math.nan
+
+    # Convert the points at the ends of this part exactly.
+    tp = ta + s0 * (tb - ta)
+    tq = ta + s1 * (tb - ta)
+    px, py, pz = ecef_to_grid(ox + tp * dx, oy + tp * dy, oz + tp * dz, params, lut_x, lut_y)
+    qx, qy, qz = ecef_to_grid(ox + tq * dx, oy + tq * dy, oz + tq * dz, params, lut_x, lut_y)
+
+    return tp, px, py, pz, tq, qx, qy, qz
 
 
 def ellipsoid_hits(
@@ -648,7 +767,7 @@ def ellipsoid_hits(
     return r1, r2
 
 
-def clip_to_band(
+def clip_ray(
     ox: float,
     oy: float,
     oz: float,
@@ -657,12 +776,13 @@ def clip_to_band(
     dz: float,
     params: GridParams,
     limits: RayLimits,
-) -> tuple[float, float]:
-    # The ray parameter interval [t0, t1] inside the height band of the
-    # terrain and inside the largest range. This removes the empty space
-    # above the terrain, which can be hundreds of kilometers for a
-    # satellite. The interval is empty (not t1 > t0) when the ray misses
-    # the band.
+) -> tuple[float, float, float]:
+    # The ray parameter interval [t0, t1] where the ray can be over the raster
+    # and in its height band, inside the largest range. This removes the empty
+    # space above and around the terrain, which can be hundreds of kilometers.
+    # The interval is empty (not t1 > t0) when there is no such part.
+    # The third value is the end of the interval before the clip to the sphere.
+    # It is larger than t1 only when the ray ends outside the raster.
 
     # The band is the shell between two grown ellipsoids.
     a = params[P_A]
@@ -670,7 +790,7 @@ def clip_to_band(
     h_min = limits[L_H_MIN]
     h_max = limits[L_H_MAX]
     top_in, top_out = ellipsoid_hits(ox, oy, oz, dx, dy, dz, a + h_max, b + h_max)
-    bottom_in, _ = ellipsoid_hits(ox, oy, oz, dx, dy, dz, a + h_min, b + h_min)
+    bottom_in, bottom_out = ellipsoid_hits(ox, oy, oz, dx, dy, dz, a + h_min, b + h_min)
 
     # Start where the ray enters the top ellipsoid, or at the camera when the
     # camera is already inside it.
@@ -684,7 +804,31 @@ def clip_to_band(
     if limits[L_T_MAX] < t1:
         t1 = limits[L_T_MAX]
 
-    return t0, t1
+    if not t1 > t0:
+        return t0, t1, t1
+
+    # The sphere around the terrain. The camera position is relative to its center.
+    r = limits[L_RADIUS]
+    ox = ox - limits[L_CENTER]
+    oy = oy - limits[L_CENTER + 1]
+    oz = oz - limits[L_CENTER + 2]
+    if bottom_in <= 0.0 and bottom_out >= 0.0:
+        # The camera is below the band, so it can be under the raster but
+        # outside the sphere. Its ray must start at the camera to give the
+        # correct state. Thus use a sphere that holds the camera too.
+        r = r + math.sqrt(ox * ox + oy * oy + oz * oz)
+
+    # Clip the rest to the sphere.
+    near, far = ellipsoid_hits(ox, oy, oz, dx, dy, dz, r, r)
+    if not far > t0 or near >= t1:
+        return t0, t0, t1
+    t_band = t1
+    if near > t0:
+        t0 = near
+    if far < t1:
+        t1 = far
+
+    return t0, t1, t_band
 
 
 def trace_one(
@@ -713,49 +857,72 @@ def trace_one(
     if not math.isfinite(ox + oy + oz + dx + dy + dz):
         return math.nan, S_INVALID
 
-    # Clip the ray to the height band. Cut the rest into the fewest equal
-    # segments that are each at most limits[L_SEGMENT] long.
-    t_start, t_end = clip_to_band(ox, oy, oz, dx, dy, dz, params, limits)
+    # Clip the ray to the space of the terrain. Cut the rest into the fewest
+    # equal segments that are each at most limits[L_SEGMENT] long.
+    t_start, t_end, t_band = clip_ray(ox, oy, oz, dx, dy, dz, params, limits)
     if not t_end > t_start:
+        # The ray gets to the height band, but not to the raster.
+        if t_end < t_band:
+            return math.nan, S_OUTSIDE
         # The ray does not get to the band: it is too short, or it stays above.
         if t_end == limits[L_T_MAX]:
             return math.nan, S_MAX_RANGE
         return math.nan, S_SKY
     nseg = int((t_end - t_start) / limits[L_SEGMENT]) + 1
 
-    # The raster size in cells.
+    # The raster size in cells, and the mean radius of the ellipsoid.
     rows = shp[0, 0]
     cols = shp[0, 1]
+    radius = 0.5 * (params[P_A] + params[P_B])
 
-    # Grid coordinates of the start of the first segment. Each segment end
-    # is the start of the next segment, so each point converts only once.
+    # Table and grid coordinates of the start of the first segment. Each segment
+    # end is the start of the next segment, so each point converts only once.
     step = (t_end - t_start) / nseg
     ta = t_start
-    ax, ay, az = ecef_to_grid(ox + ta * dx, oy + ta * dy, oz + ta * dz, params, lut_x, lut_y)
+    au, av, az = ecef_to_table(ox + ta * dx, oy + ta * dy, oz + ta * dz, params)
+    ax, ay = table_to_grid(au, av, params, lut_x, lut_y)
 
     for k in range(nseg):
         # The last segment ends exactly at t_end, with no round-off.
         tb = t_end if k == nseg - 1 else t_start + (k + 1) * step
-        bx, by, bz = ecef_to_grid(ox + tb * dx, oy + tb * dy, oz + tb * dz, params, lut_x, lut_y)
+        bu, bv, bz = ecef_to_table(ox + tb * dx, oy + tb * dy, oz + tb * dz, params)
+        bx, by = table_to_grid(bu, bv, params, lut_x, lut_y)
 
-        # Skip a segment with an end outside the grid mapping (NaN), and a
-        # segment with both ends on the same outer side of the raster. Thus
-        # the walk only gets coordinates near the raster, which fit in int32.
-        finite = math.isfinite(ax) and math.isfinite(ay) and math.isfinite(bx) and math.isfinite(by)
+        # The walk goes from the point p to the point q. This is either the full
+		# segment, or the part inside the lookup tables when the end lies outside
+		# them (NaN).
+        tp, px, py, pz = ta, ax, ay, az
+        tq, qx, qy, qz = tb, bx, by, bz
+        if not (math.isfinite(ax + ay) and math.isfinite(bx + by)):
+            tp, px, py, pz, tq, qx, qy, qz = cut_at_table(
+                ox, oy, oz, dx, dy, dz, ta, tb, au, av, bu, bv, params, lut_x, lut_y
+            )
+
+        # Skip a segment outside the lookup tables, and a segment with both ends
+        # on the same outer side of the raster. Thus the walk only gets
+        # coordinates near the raster, which fit in int32.
+        finite = math.isfinite(px + py) and math.isfinite(qx + qy)
         overlaps = (
-            (ax >= 0.0 or bx >= 0.0) and (ax <= cols or bx <= cols)
-            and (ay >= 0.0 or by >= 0.0) and (ay <= rows or by <= rows)
+            (px >= 0.0 or qx >= 0.0) and (px <= cols or qx <= cols)
+            and (py >= 0.0 or qy >= 0.0) and (py <= rows or qy <= rows)
         )  # fmt: skip
         if finite and overlaps:
             # The walk uses grid coordinates relative to the grid point next
             # to the segment start, in the number types of the walk.
-            col0 = index(ax)
-            row0 = index(ay)
+            col0 = index(px)
+            row0 = index(py)
+
+            # The height of a straight line above a sphere of radius R is
+            # almost a parabola. Its second derivative is the square of the
+            # horizontal speed, divided by the distance from the center.
+            length = tq - tp
+            rise = qz - pz
+            curve = 0.5 * (length * length - rise * rise) / (radius + pz)
             t, state = trace_segment(
                 hgt, pyr, offs, shp, row0, col0,
-                real(ax - col0), real(ay - row0), real(az),
-                real(bx - col0), real(by - row0), real(bz),
-                stack,
+                real(px - col0), real(py - row0), real(pz),
+                real(qx - col0), real(qy - row0), real(qz),
+                real(curve), stack,
             )  # fmt: skip
 
             # The walk gives the stop as a fraction of the segment. Convert it
@@ -765,16 +932,19 @@ def trace_one(
             if state != S_CONTINUE:
                 if state == S_UNDERGROUND and k > 0:
                     state = S_HOLE
-                return ta + t * (tb - ta), state
+                return tp + t * (tq - tp), state
 
         ta = tb
+        au = bu
+        av = bv
         ax = bx
         ay = by
         az = bz
 
     # No stop. The end point (ax, ay, az) of the ray gives the reason. NaN
-    # coordinates compare False.
-    if not (ax >= 0.0 and ax <= cols and ay >= 0.0 and ay <= rows):
+    # coordinates compare False. A ray that leaves the sphere is not over the
+    # raster at its end.
+    if t_end < t_band or not (ax >= 0.0 and ax <= cols and ay >= 0.0 and ay <= rows):
         return math.nan, S_OUTSIDE
     if t_end == limits[L_T_MAX]:
         return math.nan, S_MAX_RANGE
