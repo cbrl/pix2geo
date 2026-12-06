@@ -198,6 +198,58 @@ def test_nodata_hole_is_transparent(backend_name):
     assert float(res.alt) == pytest.approx(1000.0, abs=0.01)
 
 
+def test_raster_with_one_cell(backend_name):
+    # This raster has no quadtree level above its cell.
+    h = np.array([[100.0, 110.0], [120.0, 130.0]])
+    ter = Terrain.from_array(h, Affine(0.01, 0, LON0 - 0.01, 0, -0.01, LAT0 + 0.01))
+    assert ter.pyramid.num_levels == 1 and ter.pyramid.data.size == 0
+    down = CameraPose.from_euler(LAT0, LON0, 1000.0, yaw=0, pitch=-90, roll=0)
+    res = Geolocator(ter, backend=backend_name).pixel_to_geo(CAM, down, CENTER)
+    assert bool(res.hit) and float(res.alt) == pytest.approx(115.0, abs=0.01)
+
+
+def test_ecef_and_alt_msl_are_computed_on_request():
+    class CountingGeoid:
+        calls = 0
+
+        def undulation(self, lat, lon):
+            assert np.isfinite(lat).all() and np.isfinite(lon).all()
+            self.calls += 1
+            return -20.0 + 0.1 * np.asarray(lat)
+
+    h, tr = hills()
+    geoid = CountingGeoid()
+    geo = Geolocator(Terrain.from_array(h, tr, "EPSG:4326", geoid=geoid), backend="python")
+    pose = CameraPose.from_euler(LAT0, LON0, 3000.0, yaw=45, pitch=-15, roll=0)
+    uv = np.stack(np.meshgrid([50.0, 320.0, 600.0], [10.0, 100.0, 300.0, 470.0]), axis=-1)
+    geoid.calls = 0
+    res = geo.pixel_to_geo(CAM, pose, uv)
+    assert 0 < res.hit.sum() < res.hit.size
+
+    # Nothing is computed before the first access, also not for a selection.
+    part = res[1:, ::2]
+    assert geoid.calls == 0
+    assert not {"ecef", "alt_msl"} & (vars(res).keys() | vars(part).keys())
+
+    # The second access does no work.
+    assert res.alt_msl is res.alt_msl and res.ecef is res.ecef
+    assert geoid.calls == 1
+    np.testing.assert_allclose(res.alt_msl, res.alt + 20.0 - 0.1 * res.lat, rtol=0, atol=1e-9)
+
+    # The position is on the ray. A miss gives NaN.
+    d = pose.rays_to_ecef(CAM.pixel_to_ray(uv[..., 0], uv[..., 1]))
+    point = geo.camera_position_ecef(pose) + res.range[..., None] * d
+    np.testing.assert_allclose(res.ecef, point, rtol=0, atol=1e-6)
+    assert (np.isnan(res.ecef).all(axis=-1) == ~res.hit).all()
+
+    # A selection has the same values, also for one ray.
+    np.testing.assert_array_equal(part.ecef, res.ecef[1:, ::2])
+    np.testing.assert_array_equal(part.alt_msl, res.alt_msl[1:, ::2])
+    one = res[2, 1]
+    np.testing.assert_allclose(one.ecef, res.ecef[2, 1], rtol=0, atol=1e-8)
+    assert float(one.alt_msl) == res.alt_msl[2, 1]
+
+
 def test_geoid_and_altitude_references():
     h, tr = hills()
     ortho = Terrain.from_array(h, tr, "EPSG:4326", geoid=-20.0)

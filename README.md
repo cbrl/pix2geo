@@ -51,6 +51,9 @@ batch shape:
 | `status` | What happened to the ray. |
 | `hit` | True when the ray hit the DEM (`status == RayStatus.HIT`). |
 
+`alt_msl` and `ecef` are computed on the first access. A full image that does not use them does not
+pay for them.
+
 Rays that miss the DEM result in a NaN value. With `fallback_height=h`, they hit the ellipsoid
 grown by `h` meters instead. Then `hit` stays False, and `status` keeps the reason for the miss.
 
@@ -181,7 +184,8 @@ that dataset, so the loader does not close it.
   block of at most 2 x 2 nodes, not at the root:
    - A slab test clips the segment to the node footprint.
    - If the clipped segment stays above the node maximum, the kernel skips the whole node.
-   - At a leaf cell, the kernel solves the exact segment / bilinear-patch intersection. This is a
+   - The quadtree does not store the cells, which would need as much memory as the DEM. At a leaf
+     cell, the kernel gets the maximum from the four posts. Then it solves the exact segment / bilinear-patch intersection. This is a
      quadratic equation in the segment parameter.
    - The near-to-far order makes the first leaf hit the nearest hit, so the ray stops there.
    - A ray that is already below the surface when it enters a cell also stops, without a hit. It

@@ -20,24 +20,30 @@ def test_pyramid_is_max_quadtree():
     rng = np.random.default_rng(3)
     h = rng.uniform(0, 100, size=(37, 53)).astype(np.float32)
     h[10, 10] = np.nan
+    h[20:29, 4:13] = np.nan
     pyr = HeightPyramid(h)
-    cell = pyr.levels[0]
-    assert cell.shape == (36, 52)
-    # A cell with a nodata corner is a hole.
-    assert np.isneginf(cell[9:11, 9:11]).all()
-    ref = np.nanmax(np.stack([h[:-1, :-1], h[:-1, 1:], h[1:, :-1], h[1:, 1:]]), axis=0)
-    ok = np.isfinite(cell)
-    np.testing.assert_array_equal(cell[ok], ref[ok])
-    for k in range(1, pyr.num_levels):
-        lv, below = pyr.levels[k], pyr.levels[k - 1]
-        for i in range(lv.shape[0]):
-            for j in range(lv.shape[1]):
-                block = below[2 * i : 2 * i + 2, 2 * j : 2 * j + 2]
-                assert lv[i, j] == block.max()
+
+    # The maximum of each cell. A cell with a nodata corner is a hole.
+    cell = np.max(np.stack([h[:-1, :-1], h[:-1, 1:], h[1:, :-1], h[1:, 1:]]), axis=0)
+    cell[np.isnan(cell)] = -np.inf
+
+    # Each node of level k holds the maximum of its 2^k x 2^k cells. The levels
+    # above the cells are stored.
+    assert pyr.num_levels == len(pyr.shapes) == len(pyr.offsets) == len(pyr.levels) + 1
+    assert tuple(pyr.shapes[0]) == cell.shape
+    for k, lv in enumerate(pyr.levels, start=1):
+        size = 2**k
+        assert lv.shape == tuple(pyr.shapes[k]) == (-(-36 // size), -(-52 // size))
+        for i, j in np.ndindex(lv.shape):
+            assert lv[i, j] == cell[i * size : (i + 1) * size, j * size : (j + 1) * size].max()
+    assert np.isneginf(pyr.levels[1][5, 1])  # a node that has only holes
+
+    # The cells would need as much memory as the DEM.
+    assert pyr.nbytes < 0.4 * h.nbytes
     assert pyr.levels[-1].shape == (1, 1)
     assert pyr.levels[-1][0, 0] == np.nanmax(h)
     # Flat storage matches the levels.
-    for k, lv in enumerate(pyr.levels):
+    for k, lv in enumerate(pyr.levels, start=1):
         o = pyr.offsets[k]
         np.testing.assert_array_equal(pyr.data[o : o + lv.size], lv.ravel())
 

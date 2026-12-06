@@ -62,11 +62,12 @@ StatusArray = NDArray[np.uint8]
 #: NaN marks nodata.
 HeightGrid = NDArray[np.float32]
 
-#: All the max quadtree levels in one flat array. See
+#: The max quadtree levels above the cell level in one flat array. See
 #: :class:`~pix2geo.quadtree.HeightPyramid`.
 PyramidData = NDArray[np.float32]
 
 #: Start index of each quadtree level in :data:`PyramidData`, shape ``(levels,)``.
+#: The entry of level 0 has no use, because the cell level is not stored.
 LevelOffsets = NDArray[np.int64]
 
 #: ``(rows, cols)`` of each quadtree level, shape ``(levels, 2)``. Level 0 is

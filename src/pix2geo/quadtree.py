@@ -13,15 +13,17 @@ __all__ = ["HeightPyramid"]
 class HeightPyramid:
     """A max quadtree (maximum mipmap) over the terrain cells.
 
-    Each cell in level 0 holds the maximum of its four corner posts. Each
-    higher level holds the maximum of a 2x2 block of the level below. The top
-    level is one node that covers the whole raster. Holes have a value of
-    ``-inf``, so the ray caster never descends into them.
+    Each level the lowest (level 0) holds the maximum of a 2x2 block of the
+    level below. The top level is one node that covers the whole raster. A cell
+    with a NaN post is a hole and has a value of ``-inf``, so the ray caster
+    never descends into them.
 
-    The levels are stored in one flat array for the compute kernels.
-    Node ``(i, j)`` of level ``k`` is located at
-    ``data[offsets[k] + i * shapes[k, 1] + j]``.
-    :attr:`levels` holds 2-D views into that array.
+    Level 0 is not stored, as it would be as large as the DEM. The ray caster
+    reads the four posts instead. The other levels are stored in one flat array
+    for the compute kernels. Node ``(i, j)`` of level ``k >= 1`` is located at
+    ``data[offsets[k] + i * shapes[k, 1] + j]``. :attr:`shapes` and
+    :attr:`offsets` have a row for level 0 too, but its offset has no use.
+    :attr:`levels` holds 2-D views into that array: ``levels[0]`` is level 1.
     """
 
     def __init__(self, heights: ArrayLike) -> None:
@@ -30,15 +32,22 @@ class HeightPyramid:
             raise ValueError("the elevation grid must be 2-D with at least 2x2 posts")
 
         # Each level halves both axes of the level below, until one node remains.
-        levels = [_cell_maximum(h)]
-        while levels[-1].shape != (1, 1):
-            levels.append(_reduce_2x2(levels[-1]))
+        # The cell level is temporary.
+        level = _cell_maximum(h)
+        shapes = [level.shape]
+        stored = []
+        while level.shape != (1, 1):
+            level = _reduce_2x2(level)
+            shapes.append(level.shape)
+            stored.append(level.ravel())
 
         # Store the levels one after the other. offsets[k] is the start of level k.
-        self.shapes: LevelShapes = np.array([lv.shape for lv in levels], dtype=np.int64)
+        # A raster with only one cell has no stored level.
+        self.shapes: LevelShapes = np.array(shapes, dtype=np.int64)
         sizes = self.shapes[:, 0] * self.shapes[:, 1]
+        sizes[0] = 0
         self.offsets: LevelOffsets = np.concatenate([[0], np.cumsum(sizes)[:-1]]).astype(np.int64)
-        self.data: PyramidData = np.concatenate([lv.ravel() for lv in levels])
+        self.data: PyramidData = np.concatenate([np.empty(0, np.float32), *stored])
 
         # The GPU backends copy these arrays once, so they must not change. The
         # level views below get the read-only flag from the data.
@@ -47,15 +56,17 @@ class HeightPyramid:
 
         self.levels: list[NDArray[np.float32]] = [
             self.data[o : o + n].reshape(shape)
-            for o, n, shape in zip(self.offsets, sizes, self.shapes)
+            for o, n, shape in zip(self.offsets[1:], sizes[1:], self.shapes[1:])
         ]
 
     @property
     def num_levels(self) -> int:
-        return len(self.levels)
+        """The number of levels, with the cell level."""
+        return len(self.shapes)
 
     @property
     def nbytes(self) -> int:
+        """The size of the stored levels."""
         return self.data.nbytes
 
 

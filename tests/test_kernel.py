@@ -152,7 +152,8 @@ def test_walk_matches_a_test_of_each_cell():
             ta, tb = kernels.clip_slab(y0, dy, i, i + 1, ta, tb)
             if ta > tb or np.isnan(h[i : i + 2, j : j + 2]).any():
                 continue
-            t = kernels.bilinear_hit(h, i, j, x0 - j, y0 - i, z0, dx, dy, dz, curve, ta, tb)
+            posts = h[[i, i, i + 1, i + 1], [j, j + 1, j, j + 1]].astype(float)
+            t = kernels.bilinear_hit(*posts, x0 - j, y0 - i, z0, dx, dy, dz, curve, ta, tb)
             if t >= 0.0:
                 first = min(first, (t, _kernel.S_HIT))
             elif t == _kernel.BELOW:

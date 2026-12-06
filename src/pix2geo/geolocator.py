@@ -16,8 +16,8 @@ Pipeline
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import lru_cache
+from dataclasses import dataclass, field
+from functools import cached_property, lru_cache
 from typing import Any
 
 import numpy as np
@@ -26,6 +26,7 @@ from ._geodesy import ecef_to_geodetic, geodetic_to_ecef, ray_ellipsoid_intersec
 from ._typing import ArrayLike, BoolArray, FloatArray, StatusArray
 from .backends import Backend, get_backend
 from .camera import CameraIntrinsics
+from .geoid import SupportsUndulation
 from .pose import CameraPose
 from .status import RayStatus
 from .terrain import Terrain
@@ -60,26 +61,48 @@ class GeoResult:
         WGS84 geodetic latitude and longitude in degrees. NaN on a miss.
     alt:
         Height above the WGS84 ellipsoid in meters.
-    ecef:
-        ECEF position in meters, shape ``(..., 3)``.
     range:
         Slant range from the camera in meters.
     status:
         The :class:`~pix2geo.status.RayStatus` of each ray, as uint8: a hit, or
         the reason why the ray has no terrain point. A ray that gets its point
         from the fallback surface keeps the reason why it missed the terrain.
-    alt_msl:
-        Orthometric height (above the geoid of the terrain), or ``None``
-        when the terrain has no geoid model.
+    geoid:
+        The geoid model of the terrain, or ``None``.
+
+    :attr:`ecef` and :attr:`alt_msl` are not computed until the first access,
+    because a full image does not always need them.
     """
 
     lat: FloatArray
     lon: FloatArray
     alt: FloatArray
-    ecef: FloatArray
     range: FloatArray
     status: StatusArray
-    alt_msl: FloatArray | None = None
+    geoid: SupportsUndulation | None = field(default=None, repr=False)
+
+    @cached_property
+    def ecef(self) -> FloatArray:
+        """ECEF position in meters, shape ``(..., 3)``. NaN on a miss."""
+        return geodetic_to_ecef(self.lat, self.lon, self.alt)
+
+    @cached_property
+    def alt_msl(self) -> FloatArray | None:
+        """Orthometric height (above the geoid of the terrain) in meters.
+
+        ``None`` when the terrain has no geoid model.
+        """
+        if self.geoid is None:
+            return None
+
+        # The geoid model gets only the points that exist.
+        lat, lon, alt = np.asarray(self.lat), np.asarray(self.lon), np.asarray(self.alt)
+        alt_msl = np.full(alt.shape, np.nan)
+        ok = np.isfinite(lat)
+        if ok.any():
+            alt_msl[ok] = alt[ok] - self.geoid.undulation(lat[ok], lon[ok])
+
+        return alt_msl
 
     @property
     def hit(self) -> BoolArray:
@@ -96,10 +119,9 @@ class GeoResult:
             lat=self.lat[idx],
             lon=self.lon[idx],
             alt=self.alt[idx],
-            ecef=self.ecef[idx],
             range=self.range[idx],
             status=self.status[idx],
-            alt_msl=None if self.alt_msl is None else self.alt_msl[idx],
+            geoid=self.geoid,
         )
 
 
@@ -296,17 +318,13 @@ class Geolocator:
             points = o_miss + t_hit[miss, None] * d[miss]
             lat[miss], lon[miss], alt[miss] = ecef_to_geodetic(points)
 
-        points = o + t_hit[:, None] * d
-        alt_msl = self._orthometric(lat, lon, alt)
-
         return GeoResult(
             lat=lat.reshape(shape),
             lon=lon.reshape(shape),
             alt=alt.reshape(shape),
-            ecef=points.reshape((*shape, 3)),
             range=t_hit.reshape(shape),
             status=status.reshape(shape),
-            alt_msl=None if alt_msl is None else alt_msl.reshape(shape),
+            geoid=self.terrain.geoid,
         )
 
     def _trace(self, o: FloatArray, d: FloatArray) -> FloatArray:
@@ -325,18 +343,6 @@ class Geolocator:
         ]
 
         return batches[0] if len(batches) == 1 else np.concatenate(batches, axis=1)
-
-    def _orthometric(self, lat: FloatArray, lon: FloatArray, alt: FloatArray) -> FloatArray | None:
-        """Heights above the terrain geoid, or None when the terrain has no geoid."""
-        if self.terrain.geoid is None:
-            return None
-
-        alt_msl = np.full_like(alt, np.nan)
-        ok = np.isfinite(lat)
-        if ok.any():
-            alt_msl[ok] = alt[ok] - self.terrain.geoid.undulation(lat[ok], lon[ok])
-
-        return alt_msl
 
 
 def pixel_to_geo(

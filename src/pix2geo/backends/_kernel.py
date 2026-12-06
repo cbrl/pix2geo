@@ -29,7 +29,8 @@ each segment, the kernel:
    a. Clip the segment against the node footprint (slab test).
    b. Skip the node when the clipped segment stays above the node maximum.
       This rejects large empty areas in one step.
-   c. At a leaf cell, solve the exact segment / bilinear-patch
+   c. At a leaf cell, get the maximum from the four corner posts, because the
+      quadtree does not store it. Then solve the exact segment / bilinear-patch
       intersection. This is a quadratic equation in the segment parameter.
 
 The visit order is near-to-far, so the first leaf hit is the nearest hit.
@@ -313,9 +314,10 @@ index = int
 
 
 def bilinear_hit(
-    hgt: HeightGrid,
-    i: int,
-    j: int,
+    h00: float,
+    h10: float,
+    h01: float,
+    h11: float,
     u0: float,
     v0: float,
     z0: float,
@@ -327,18 +329,13 @@ def bilinear_hit(
     tb: float,
 ) -> float:
     # Smallest t in [ta, tb] where the segment (u0, v0, z0) + t (dx, dy, dz)
-    # goes through the bilinear patch of cell (i, j) from above. The height of
+    # goes through the bilinear patch of a cell from above. The height of
     # the segment is less than this line by curve t (1 - t). (u0, v0) is the
     # segment start relative to the cell corner. Returns NO_HIT if there is
     # none, and BELOW if the segment is already below the patch at ta.
 
-    # The four corner posts of the cell.
-    h00 = real(hgt[i, j])
-    h10 = real(hgt[i, j + 1])
-    h01 = real(hgt[i + 1, j])
-    h11 = real(hgt[i + 1, j + 1])
-
-    # The patch is H(u, v) = h00 + b u + c v + d u v, where (u, v) is the
+    # The four corner posts of the cell are h00 at (0, 0), h10 at (1, 0), h01 at
+    # (0, 1) and h11 at (1, 1). The patch is H(u, v) = h00 + b u + c v + d u v, where (u, v) is the
     # position in the cell.
     b = h10 - h00
     c = h01 - h00
@@ -505,18 +502,27 @@ def trace_segment(
             continue
 
         # The height at both ends. Between them, the parabola is at most
-        # curve (tb - ta)^2 / 4 below the straight line. Skip the node if this
-        # lower limit is above the highest terrain in the node.
+        # curve (tb - ta)^2 / 4 below the straight line. zmin is this lower limit.
         za = z0 + ta * (dz - curve * (1.0 - ta))
         zb = z0 + tb * (dz - curve * (1.0 - tb))
         zmin = (za if za < zb else zb) - 0.25 * curve * (tb - ta) * (tb - ta)
-        if zmin > pyr[offs[k] + i * shp[k, 1] + j]:
-            continue
 
-        # A leaf is one cell: do the exact test on its bilinear patch. The
-        # footprint corner (xlo, ylo) is the cell corner.
+        # A leaf is one cell. Its four corner posts give its highest terrain.
         if k == 0:
-            t = bilinear_hit(hgt, i, j, x0 - xlo, y0 - ylo, z0, dx, dy, dz, curve, ta, tb)
+            h00 = real(hgt[i, j])
+            h10 = real(hgt[i, j + 1])
+            h01 = real(hgt[i + 1, j])
+            h11 = real(hgt[i + 1, j + 1])
+
+            # Skip a hole, which has a NaN post, and a cell below the segment.
+            if not math.isfinite(h00 + h10 + h01 + h11):
+                continue
+            if zmin > max(max(h00, h10), max(h01, h11)):
+                continue
+
+            # Do the exact test on the bilinear patch. The footprint corner
+            # (xlo, ylo) is the cell corner.
+            t = bilinear_hit(h00, h10, h01, h11, x0 - xlo, y0 - ylo, z0, dx, dy, dz, curve, ta, tb)
             if t >= 0.0:
                 return t, S_HIT
             if t == BELOW:
@@ -530,6 +536,10 @@ def trace_segment(
                 if ta > 0.0:
                     return ta, S_OUTSIDE  # it came in through the raster edge
                 return ta, S_UNDERGROUND  # the segment starts here
+            continue
+
+        # Skip the node if the segment is above its highest terrain.
+        if zmin > pyr[offs[k] + i * shp[k, 1] + j]:
             continue
 
         # Push the children far-to-near, so the near child pops first. n = 3
