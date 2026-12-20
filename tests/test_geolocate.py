@@ -13,6 +13,7 @@ from conftest import (
     LON0,
     UTM,
     ecef_reference,
+    enu_axes_reference,
     geodetic_reference,
     hills,
     polar_terrain,
@@ -468,6 +469,128 @@ def test_raster_that_holds_a_pole(backend_name, crs, pole):
         res = geo.pixel_to_geo(CAM, pose, [(0, 0), CENTER, (639, 479)])
         assert res.hit.all()
         np.testing.assert_allclose(res.alt, ter.height_at(res.lat, res.lon), atol=0.02)
+
+
+# ---- Quality of the hits ----------------------------------------------------
+
+
+def test_hit_geometry_on_flat_terrain():
+    # The terrain is the ellipsoid at 500 m. The upper pixels see the sky. The middle
+    # ones stop at the largest range, so they get a point on the fallback surface,
+    # which is below the terrain.
+    geo = Geolocator(flat_terrain(500.0, n=200), backend="python", max_range=1000.0)
+    pose = CameraPose.from_euler(LAT0, LON0, 900.0, yaw=60, pitch=-12, roll=4)
+    px = np.stack(np.meshgrid(np.linspace(0, 639, 5), np.linspace(0, 479, 6)), -1)
+    res = geo.pixel_to_geo(CAM, pose, px, fallback_height=490.0)
+    q = geo.hit_geometry(pose, res)
+    fallback = ~res.hit & np.isfinite(geo.terrain.height_at(res.lat, res.lon))
+    kinds = [res.hit, fallback, np.isnan(res.lat)]
+    assert all(kind.any() for kind in kinds)
+    for values in (q.slope, q.grazing, q.sensitivity, q.normal[..., 0]):
+        np.testing.assert_array_equal(np.isfinite(values), res.hit)
+
+    # The angle of the ray below the horizontal at the hit, with the axes of PROJ.
+    rays = pose.rays_to_ecef(CAM.pixel_to_ray(px[..., 0], px[..., 1]))[res.hit]
+    up = [enu_axes_reference(*p)[2] for p in zip(res.lat[res.hit], res.lon[res.hit])]
+    angle = np.arcsin(-np.einsum("ij,ij->i", rays, up))
+    np.testing.assert_allclose(q.normal[res.hit], [[0.0, 0.0, 1.0]] * res.hit.sum(), atol=1e-9)
+    np.testing.assert_allclose(q.slope[res.hit], 0.0, atol=1e-5)
+    np.testing.assert_allclose(q.grazing[res.hit], np.degrees(angle), rtol=1e-6)
+    np.testing.assert_allclose(q.sensitivity[res.hit], 1.0 / np.tan(angle), rtol=1e-6)
+
+    # One pixel gives 0-d arrays.
+    one = geo.hit_geometry(pose, res[-1, 2])
+    assert one.grazing.shape == () and one.normal.shape == (3,)
+    assert float(one.grazing) == q.grazing[-1, 2]
+
+
+def test_sensitivity_predicts_the_move_of_the_hits(backend_name):
+    # Raise a rough DEM a little. Each hit then moves by its sensitivity.
+    dh = 1.0 / 256
+    h, tr = hills()
+    h = np.round(h + np.random.default_rng(1).uniform(-50, 50, h.shape)).astype(np.float32)
+    ter = Terrain.from_array(h, tr)
+    geo = Geolocator(ter, backend=backend_name)
+    pose = CameraPose.from_euler(LAT0, LON0, 2300.0, yaw=200, pitch=-25, roll=0)
+    px = np.random.default_rng(2).uniform(0, [639, 479], (300, 2))
+    res = geo.pixel_to_geo(CAM, pose, px)
+    raised = Geolocator(Terrain.from_array(h + dh, tr), backend=backend_name)
+    move = raised.pixel_to_geo(CAM, pose, px).ecef - res.ecef
+
+    # A hit that moves into another cell has another slope there.
+    cell = np.floor(ter.lonlat_to_grid(res.lon, res.lat))
+    after = raised.pixel_to_geo(CAM, pose, px)
+    same = res.hit & (cell == np.floor(ter.lonlat_to_grid(after.lon, after.lat))).all(axis=0)
+    assert same.sum() > 200
+    up = np.array([enu_axes_reference(*p)[2] for p in zip(res.lat[same], res.lon[same])])
+    move = move[same]
+    move = np.linalg.norm(move - np.einsum("ij,ij->i", move, up)[:, None] * up, axis=-1)
+
+    # The cells are not planes. The CuPy backend has a height noise of about 0.1 mm,
+    # which is 3 % of dh.
+    q = geo.hit_geometry(pose, res)
+    assert (q.grazing[res.hit] > 0).all() and np.median(q.slope[res.hit]) > 20
+    np.testing.assert_allclose(move, dh * q.sensitivity[same], rtol=0.05, atol=1e-3)
+
+
+def test_hit_geometry_of_rays_with_many_origins(hills_terrain):
+    # Vertical rays onto known points. The angle to the surface is 90 minus the slope.
+    geo = Geolocator(hills_terrain, backend="python")
+    lat, lon = LAT0 + np.linspace(-0.1, 0.1, 8), LON0 + np.linspace(0.1, -0.1, 8)
+    up = np.array([enu_axes_reference(*p)[2] for p in zip(lat, lon)])
+    origins = ecef_reference(lat, lon, 3000.0)
+    q = geo.hit_geometry(origins, geo.rays_to_geo(origins, -up))
+    np.testing.assert_allclose(q.normal, hills_terrain.normal_at(lat, lon), atol=1e-6)
+    np.testing.assert_allclose(q.grazing, 90.0 - q.slope, atol=1e-5)
+    np.testing.assert_allclose(q.sensitivity, 0.0, atol=1e-6)
+    assert q.slope.max() > 4
+
+    # The pose gives the same as the camera position.
+    pose = CameraPose.from_euler(LAT0, LON0, 700.0, yaw=10, pitch=-50, roll=0, alt_ref="agl")
+    res = geo.pixel_to_geo(CAM, pose, [(0, 0), (300, 200)])
+    a = geo.hit_geometry(pose, res)
+    b = geo.hit_geometry(geo.camera_position_ecef(pose), res)
+    np.testing.assert_array_equal(a.grazing, b.grazing)
+    with pytest.raises(ValueError, match="origins"):
+        geo.hit_geometry([1.0, 2.0], res)
+
+
+def test_ground_sample_distance():
+    # Straight down on flat terrain, one pixel covers the height over the focal length.
+    cam = CameraIntrinsics(40, 30, 50.0, 80.0, 19.5, 14.5)
+    geo = Geolocator(flat_terrain(500.0), backend="python")
+    down = CameraPose.from_euler(LAT0, LON0, 900.0, yaw=0, pitch=-90, roll=0)
+    gsd_u, gsd_v = geo.ground_sample_distance(cam, down, (19, 14))
+    assert gsd_u.shape == gsd_v.shape == ()
+    assert float(gsd_u) == pytest.approx(400.0 / 50.0, rel=1e-4)
+    assert float(gsd_v) == pytest.approx(400.0 / 80.0, rel=1e-4)
+
+    # The upper rows see the sky. The last row and the last column of a grid have no
+    # neighbor in the grid.
+    pose = CameraPose.from_euler(LAT0, LON0, 900.0, yaw=20, pitch=-3, roll=5)
+    px = np.stack(np.meshgrid(np.arange(40.0), np.arange(30.0)), -1)
+    one_u, one_v = geo.ground_sample_distance(cam, pose, px)
+    grid_u, grid_v = geo.image_to_geo(cam, pose).ground_sample_distance(1)
+    assert 0.2 < np.isfinite(one_v).mean() < 0.9
+    np.testing.assert_allclose(grid_u[:, :-1], one_u[:, :-1], rtol=1e-6)
+    np.testing.assert_allclose(grid_v[:-1], one_v[:-1], rtol=1e-6)
+    np.testing.assert_array_equal(grid_u[:, -1], grid_u[:, -2])
+    np.testing.assert_array_equal(grid_v[-1], grid_v[-2])
+
+    # A coarse grid gives the mean of its step. The fallback surface counts too.
+    res = geo.image_to_geo(cam, down, step=5)
+    for gsd, size in zip(res.ground_sample_distance(5), (8.0, 5.0)):
+        np.testing.assert_allclose(gsd, size, rtol=1e-3)
+    far = Geolocator(geo.terrain, backend="python", max_range=100.0)
+    assert np.isnan(far.ground_sample_distance(cam, down, (19, 14))).all()
+    below = far.ground_sample_distance(cam, down, (19, 14), fallback_height=0.0)
+    np.testing.assert_allclose(below, [900.0 / 50.0, 900.0 / 80.0], rtol=1e-3)
+
+    # One row has no lower neighbors. A list of pixels is not a grid.
+    row_u, row_v = res[:1].ground_sample_distance(5)
+    assert np.isfinite(row_u).all() and np.isnan(row_v).all()
+    with pytest.raises(ValueError, match="image_to_geo"):
+        res[0].ground_sample_distance(5)
 
 
 # ---- Other camera models ----------------------------------------------------

@@ -13,8 +13,15 @@ from numpy.typing import NDArray
 from pyproj import CRS, Transformer
 
 from . import _raster
-from ._geodesy import WGS84_A, geodetic_to_ecef, polar_plane, polar_plane_inverse, wrap_lon
-from ._interp import bilinear_sample, upsample_bilinear
+from ._geodesy import (
+    WGS84_A,
+    geodetic_to_ecef,
+    polar_plane,
+    polar_plane_inverse,
+    rotate_to_enu,
+    wrap_lon,
+)
+from ._interp import bilinear_gradient, bilinear_sample, smooth_gradient, upsample_bilinear
 from ._typing import (
     ArrayLike,
     Bounds,
@@ -329,6 +336,46 @@ class Terrain:
             return h
 
         return h - self.geoid.undulation(lat, lon)
+
+    def normal_at(self, lat: ArrayLike, lon: ArrayLike, *, smooth: bool = False) -> FloatArray:
+        """Unit surface normal ``(east, north, up)`` at lat/lon, shape ``(..., 3)``.
+
+        This is the exact normal of the bilinear surface that the rays hit. It
+        jumps at the border between two cells. NaN outside the data.
+
+        With ``smooth=True``, the slopes are the mean over one post to each side.
+        They have no jumps, so shading does not show the cells. Next to a hole and
+        at the raster edge, the slopes are those of the cell.
+        """
+        lat, lon = np.broadcast_arrays(np.asarray(lat, float), np.asarray(lon, float))
+        x, y = self.lonlat_to_grid(lon, lat)
+        h = bilinear_sample(self.heights, x, y)
+
+        # The points without data are NaN or infinite here.
+        with np.errstate(invalid="ignore", divide="ignore"):
+            # The height change of one grid step along x and along y.
+            gradient = smooth_gradient if smooth else bilinear_gradient
+            dh_x, dh_y = gradient(self.heights, x, y)
+
+            # The ground vectors of one grid step along x and along y. The up part
+            # is only the earth curvature, so it has no use.
+            here = geodetic_to_ecef(lat, lon, h)
+            lon_x, lat_x = self.grid_to_lonlat(x + 1.0, y)
+            lon_y, lat_y = self.grid_to_lonlat(x, y + 1.0)
+            step_x = rotate_to_enu(geodetic_to_ecef(lat_x, lon_x, h) - here, lat, lon)
+            step_y = rotate_to_enu(geodetic_to_ecef(lat_y, lon_y, h) - here, lat, lon)
+            e_x, n_x = step_x[..., 0], step_x[..., 1]
+            e_y, n_y = step_y[..., 0], step_y[..., 1]
+
+            # The slopes to the east and to the north solve these two equations:
+            # dh_x = e_x * east + n_x * north, and the same for y.
+            det = e_x * n_y - e_y * n_x
+            east = (dh_x * n_y - dh_y * n_x) / det
+            north = (e_x * dh_y - e_y * dh_x) / det
+
+        up = 1.0 / np.sqrt(1.0 + east * east + north * north)
+
+        return np.stack([-east * up, -north * up, up], axis=-1)
 
     def bounds_wgs84(self) -> Bounds:
         """``(west, south, east, north)`` of the data area in WGS84 degrees.

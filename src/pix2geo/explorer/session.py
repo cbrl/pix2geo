@@ -56,10 +56,6 @@ _EARTH_RADIUS = 6_371_008.8
 #: The number of terrain meshes that the session keeps for the viewshed.
 _MESH_CACHE = 3
 
-#: The pixel offsets to the right and the lower neighbor.
-_RIGHT = np.array([1.0, 0.0])
-_DOWN = np.array([0.0, 1.0])
-
 #: ``warnings.catch_warnings`` changes the filters of the whole process, so only one
 #: request at a time uses it.
 _WARNINGS_LOCK = threading.Lock()
@@ -76,15 +72,6 @@ class _Mesh:
     lon: FloatArray
     height: FloatArray
     enu: FloatArray
-
-
-@dataclass
-class _HitAngles:
-    """The geometry of rays at their hit points. All angles are in degrees."""
-
-    slope: FloatArray
-    grazing: FloatArray
-    sensitivity: FloatArray
 
 
 class Session:
@@ -276,8 +263,7 @@ class Session:
         n_grid = int(req.get("grid", 0))
         edge = int(req.get("edge_points", 0))
 
-        # The probes are the picks and the image center. Their right and lower
-        # neighbors give the ground sample distance.
+        # The probes are the picks and the image center.
         probes = np.concatenate([picks, [[camera.cx, camera.cy]]]) if detail else picks
         grid = pixel_grid(camera, n_grid) if n_grid > 0 else np.empty((0, 2))
         border, corners = (
@@ -285,19 +271,19 @@ class Session:
             if edge > 0
             else (np.empty((0, 2)), np.empty(0, dtype=np.int64))
         )
-        neighbors = [probes + _RIGHT, probes + _DOWN] if detail else []
-        pixels = np.concatenate([probes, *neighbors, grid, border])
+        pixels = np.concatenate([probes, grid, border])
 
-        # One call for all the rays.
+        # One call for all the drawn rays.
+        geo = self.geolocator
         start = time.perf_counter()
-        res = self.geolocator.pixel_to_geo(camera, pose, pixels, fallback_height=fallback)
+        res = geo.pixel_to_geo(camera, pose, pixels, fallback_height=fallback)
         ms = 1e3 * (time.perf_counter() - start)
 
         # Split the result into its parts.
-        n_probe, n_grid = len(probes), len(grid)
-        parts = np.cumsum([n_probe, n_probe * len(neighbors), n_grid])
-        probe_res = res[: parts[0]]
-        border_res = res[parts[2] :]
+        n_probe = len(probes)
+        n_drawn = n_probe + len(grid)
+        probe_res = res[:n_probe]
+        border_res = res[n_drawn:]
 
         # The ray directions in the scene frame, and the ray ends. A ray that
         # misses ends at the median range of the rays that land.
@@ -320,13 +306,13 @@ class Session:
             "miss_length": miss_length,
             "grid": {
                 "pixels": _nums(grid, 2),
-                "ends": _points(ends[parts[1] : parts[2]], 3),
-                "status": status[parts[1] : parts[2]].tolist(),
+                "ends": _points(ends[n_probe:n_drawn], 3),
+                "status": status[n_probe:n_drawn].tolist(),
             },
             "border": {
-                "ends": _points(ends[parts[2] :], 3),
-                "dirs": _points(dirs[parts[2] :], 7),
-                "status": status[parts[2] :].tolist(),
+                "ends": _points(ends[n_drawn:], 3),
+                "dirs": _points(dirs[n_drawn:], 7),
+                "status": status[n_drawn:].tolist(),
                 "corners": [int(c) for c in corners],
                 "lonlat": _nums(np.stack([border_res.lon, border_res.lat], axis=-1), 9),
                 "area": self._footprint_area(border_res),
@@ -352,7 +338,8 @@ class Session:
             for k in range(n_probe)
         ]
         if detail:
-            self._add_detail(rows, pose, res, n_probe)
+            gsd = geo.ground_sample_distance(camera, pose, probes, fallback_height=fallback)
+            self._add_detail(rows, pose, probe_res, gsd)
             out["center"] = rows.pop()
             out["measure"] = self._measure(rows)
         out["picks"] = rows
@@ -480,7 +467,6 @@ class Session:
         rows, cols = res.lat.shape
 
         layers: JSON = {}
-        angles = None
         for name in names:
             if name == "status":
                 layers[name] = {"data": _b64(_status(res), "<u1")}
@@ -491,14 +477,13 @@ class Session:
             elif name == "height":
                 values = res.alt if res.alt_msl is None else res.alt_msl
             elif name == "gsd":
-                values = _grid_gsd(res.ecef, step)
+                # The geometric mean of the two directions.
+                gsd_u, gsd_v = res.ground_sample_distance(step)
+                values = np.sqrt(gsd_u * gsd_v)
             elif name == "shade":
                 values = self._shade(res, req.get("sun", (315.0, 45.0)))
             else:
-                if angles is None:
-                    origin = self.geolocator.camera_position_ecef(pose)
-                    angles = self._hit_angles(res, origin)
-                values = angles.sensitivity
+                values = self.geolocator.hit_geometry(pose, res).sensitivity
             layers[name] = {"data": _b64(values), **_spread(values)}
 
         return {
@@ -649,7 +634,7 @@ class Session:
         # The rows of the transposed camera-to-ECEF matrix are the camera axes.
         # The local frame at the camera differs a little from the scene frame.
         axes = pose.camera_to_ecef().T @ self._enu
-        local = _local_axes(pose.lat, pose.lon) @ self._enu
+        local = enu_frame(pose.lat, pose.lon)[1].T @ self._enu
 
         # The heights of the camera, and the terrain point below it.
         h = pose.ellipsoidal_altitude(terrain.geoid, terrain)
@@ -681,21 +666,11 @@ class Session:
         self,
         rows: list[JSON],
         pose: CameraPose,
-        res: GeoResult,
-        n: int,
+        probe: GeoResult,
+        gsd: tuple[FloatArray, FloatArray],
     ) -> None:
-        """Add the GSD, the angles and the UTM position to the probe rows.
-
-        ``res`` starts with the ``n`` probes, then their right neighbors, then
-        their lower neighbors.
-        """
-        probe = res[:n]
-        right = res[n : 2 * n]
-        below = res[2 * n : 3 * n]
-
-        # The ground sample distance: the hit spacing of neighbor pixels.
-        gsd_u = np.linalg.norm(right.ecef - probe.ecef, axis=-1)
-        gsd_v = np.linalg.norm(below.ecef - probe.ecef, axis=-1)
+        """Add the GSD, the angles and the UTM position to the probe rows."""
+        n = len(rows)
 
         # The horizontal distance and the bearing from the camera.
         ok = np.isfinite(probe.lat)
@@ -709,92 +684,35 @@ class Session:
         )
 
         # The angle of each ray below the local horizontal at the camera.
-        origin = self.geolocator.camera_position_ecef(pose)
-        up = _local_axes(pose.lat, pose.lon)[2]
-        dirs = probe.ecef - origin
+        up = enu_frame(pose.lat, pose.lon)[1][:, 2]
+        dirs = probe.ecef - self.geolocator.camera_position_ecef(pose)
         with np.errstate(invalid="ignore"):
             depression = np.degrees(np.arcsin(-(dirs @ up) / np.linalg.norm(dirs, axis=-1)))
-        angles = self._hit_angles(probe, origin)
+        geometry = self.geolocator.hit_geometry(pose, probe)
 
         for k, row in enumerate(rows):
             if not ok[k]:
                 continue
             row.update(
-                gsd=[_num(gsd_u[k], 4), _num(gsd_v[k], 4)],
+                gsd=[_num(gsd[0][k], 4), _num(gsd[1][k], 4)],
                 ground_distance=_num(ground[k], 3),
                 azimuth=_num(azimuth[k] % 360.0, 3),
                 depression=_num(depression[k], 4),
-                slope=_num(angles.slope[k], 3),
-                grazing=_num(angles.grazing[k], 3),
-                sensitivity=_num(angles.sensitivity[k], 4),
+                slope=_num(geometry.slope[k], 3),
+                grazing=_num(geometry.grazing[k], 3),
+                sensitivity=_num(geometry.sensitivity[k], 4),
                 utm=self._utm_json(float(probe.lat[k]), float(probe.lon[k])),
             )
-
-    def _hit_angles(self, res: GeoResult, origin: FloatArray) -> _HitAngles:
-        """The terrain slope, the grazing angle and the DEM sensitivity at each hit.
-
-        The grazing angle is the angle between the ray and the terrain
-        surface. A height error ``dh`` of the DEM moves the surface by
-        ``dh cos(slope)`` along its normal, so the hit moves along the ray by
-        that amount over ``sin(grazing)``. The horizontal part of that move,
-        for ``dh = 1 m``, is the sensitivity.
-        """
-        lat = np.ravel(res.lat)
-        lon = np.ravel(res.lon)
-        shape = np.shape(res.lat)
-        ok = np.isfinite(lat)
-
-        slope = np.full(lat.shape, np.nan)
-        grazing = np.full(lat.shape, np.nan)
-        sensitivity = np.full(lat.shape, np.nan)
-        if ok.any():
-            # The unit ray directions in the local ENU frame at each hit.
-            d = np.reshape(res.ecef, (-1, 3))[ok] - origin
-            d /= np.linalg.norm(d, axis=-1, keepdims=True)
-            d_local = np.einsum("nij,nj->ni", _local_axes(lat[ok], lon[ok]), d)
-
-            # The angles between the ray, the surface and the horizontal.
-            normal = self._surface_normals(lat[ok], lon[ok])
-            sin_grazing = -np.einsum("ni,ni->n", d_local, normal)
-            cos_depression = np.hypot(d_local[:, 0], d_local[:, 1])
-            slope[ok] = np.degrees(np.arccos(np.clip(normal[:, 2], -1.0, 1.0)))
-            grazing[ok] = np.degrees(np.arcsin(np.clip(sin_grazing, -1.0, 1.0)))
-            with np.errstate(divide="ignore", invalid="ignore"):
-                move = normal[:, 2] * cos_depression / sin_grazing
-            sensitivity[ok] = np.where(sin_grazing > 1e-6, move, np.nan)
-
-        return _HitAngles(
-            slope=slope.reshape(shape),
-            grazing=grazing.reshape(shape),
-            sensitivity=sensitivity.reshape(shape),
-        )
-
-    def _surface_normals(self, lat: FloatArray, lon: FloatArray) -> FloatArray:
-        """The unit terrain normals ``(n, 3)`` in the local ENU frame at each point.
-
-        Central differences of the bilinear surface, one post spacing apart.
-        """
-        d = self._post_spacing
-        dlat = math.degrees(d / _EARTH_RADIUS)
-        dlon = dlat / np.cos(np.radians(lat))
-        height = self.terrain.height_at
-
-        de = (height(lat, lon + dlon) - height(lat, lon - dlon)) / (2.0 * d)
-        dn = (height(lat + dlat, lon) - height(lat - dlat, lon)) / (2.0 * d)
-        normal = np.stack([-de, -dn, np.ones_like(de)], axis=-1)
-
-        return normal / np.linalg.norm(normal, axis=-1, keepdims=True)
 
     def _shade(self, res: GeoResult, sun: Any) -> FloatArray:
         """Lambert lighting of the terrain at each hit, for a sun at (azimuth, elevation)."""
         az, el = (math.radians(float(x)) for x in sun)
         light = np.array([math.sin(az) * math.cos(el), math.cos(az) * math.cos(el), math.sin(el)])
 
-        shade = np.full(np.shape(res.lat), np.nan)
-        ok = np.isfinite(res.lat) & res.hit
-        if ok.any():
-            normal = self._surface_normals(res.lat[ok], res.lon[ok])
-            shade[ok] = np.clip(normal @ light, 0.0, 1.0)
+        shade = np.full(res.lat.shape, np.nan)
+        hit = res.hit
+        normal = self.terrain.normal_at(res.lat[hit], res.lon[hit], smooth=True)
+        shade[hit] = np.clip(normal @ light, 0.0, 1.0)
 
         return shade
 
@@ -1001,20 +919,6 @@ def _spread(values: FloatArray) -> JSON:
 # ---- Geometry ---------------------------------------------------------------
 
 
-def _local_axes(lat: ArrayLike, lon: ArrayLike) -> FloatArray:
-    """The east, north and up unit vectors in ECEF, as rows, shape ``(..., 3, 3)``."""
-    phi = np.radians(lat)
-    lam = np.radians(lon)
-    sp, cp = np.sin(phi), np.cos(phi)
-    sl, cl = np.sin(lam), np.cos(lam)
-
-    east = np.stack([-sl, cl, np.zeros_like(sl)], axis=-1)
-    north = np.stack([-sp * cl, -sp * sl, cp], axis=-1)
-    up = np.stack([cp * cl, cp * sl, sp], axis=-1)
-
-    return np.stack([east, north, up], axis=-2)
-
-
 def _mean_radius(lat: float) -> float:
     """The Gaussian mean radius of curvature of WGS84 at a latitude, in meters."""
     a = 6378137.0
@@ -1033,21 +937,6 @@ def _post_spacing(terrain: Terrain) -> float:
     dy = (n - s) * k / max(rows - 1, 1)
 
     return max(0.01, min(dx, dy))
-
-
-def _grid_gsd(ecef: FloatArray, step: int) -> FloatArray:
-    """The ground sample distance of a pixel grid: the geometric mean of the
-    hit spacing along the rows and along the columns, for each pixel."""
-    rows, cols = ecef.shape[:2]
-    if rows < 2 or cols < 2:
-        return np.full((rows, cols), np.nan)
-
-    du = np.linalg.norm(np.diff(ecef, axis=1), axis=-1) / step
-    dv = np.linalg.norm(np.diff(ecef, axis=0), axis=-1) / step
-    du = np.concatenate([du, du[:, -1:]], axis=1)
-    dv = np.concatenate([dv, dv[-1:]], axis=0)
-
-    return np.sqrt(du * dv)
 
 
 def _near_miss(t: FloatArray, clearance: FloatArray, t_hit: float) -> JSON | None:

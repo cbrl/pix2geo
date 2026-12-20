@@ -23,7 +23,12 @@ from typing import Any, cast
 
 import numpy as np
 
-from ._geodesy import ecef_to_geodetic, geodetic_to_ecef, ray_ellipsoid_intersection
+from ._geodesy import (
+    ecef_to_geodetic,
+    geodetic_to_ecef,
+    ray_ellipsoid_intersection,
+    rotate_to_enu,
+)
 from ._typing import ArrayLike, BoolArray, FloatArray, StatusArray
 from .backends import Backend, get_backend
 from .camera import CameraModel, in_image
@@ -32,7 +37,16 @@ from .pose import CameraPose
 from .status import RayStatus
 from .terrain import Terrain
 
-__all__ = ["GeoResult", "Geolocator", "pixel_to_geo"]
+__all__ = ["GeoResult", "Geolocator", "HitGeometry", "pixel_to_geo"]
+
+
+def _as_pixels(pixels: ArrayLike) -> FloatArray:
+    """The pixels as a float array of shape ``(2,)`` or ``(..., 2)``."""
+    px = np.asarray(pixels, dtype=float)
+    if px.ndim == 0 or px.shape[-1] != 2:
+        raise ValueError("pixels must have shape (2,) or (..., 2)")
+
+    return px
 
 
 def _camera_rays(camera: CameraModel, u: FloatArray, v: FloatArray) -> FloatArray:
@@ -153,6 +167,28 @@ class GeoResult:
         """``(..., 3)`` array of ``(lat, lon, alt)``."""
         return np.stack([self.lat, self.lon, self.alt], axis=-1)
 
+    def ground_sample_distance(self, step: int) -> tuple[FloatArray, FloatArray]:
+        """Ground distance (m) of one pixel to the right, and of one pixel down.
+
+        This is for a result of :meth:`Geolocator.image_to_geo` with the same
+        ``step``. It is the distance between neighbor points of the grid, divided by
+        ``step``, so it needs no new rays. The last column and the last row repeat
+        the values before them. NaN where one of the two points is a miss.
+
+        The distance is large where the neighbor sees terrain behind a ridge.
+        :meth:`Geolocator.ground_sample_distance` is for single pixels.
+        """
+        if self.lat.ndim != 2:
+            raise ValueError("the result must be a pixel grid from image_to_geo")
+
+        def spacing(axis: int) -> FloatArray:
+            if self.lat.shape[axis] < 2:
+                return np.full(self.lat.shape, np.nan)
+            d = np.linalg.norm(np.diff(self.ecef, axis=axis), axis=-1) / step
+            return np.concatenate([d, np.take(d, [-1], axis=axis)], axis=axis)
+
+        return spacing(1), spacing(0)
+
     def __getitem__(self, idx: Any) -> GeoResult:
         """Select rays with a NumPy index over the batch axes."""
         return GeoResult(
@@ -163,6 +199,35 @@ class GeoResult:
             status=self.status[idx],
             geoid=self.geoid,
         )
+
+
+@dataclass(frozen=True)
+class HitGeometry:
+    """How the rays meet the terrain surface. The arrays have the same shape as the result.
+
+    All values are NaN if the ray has no terrain hit or has a hit on the
+    fallback surface.
+
+    Attributes
+    ----------
+    normal:
+        Unit surface normal ``(east, north, up)`` at the hit, shape ``(..., 3)``. See
+        :meth:`~pix2geo.Terrain.normal_at`.
+    slope:
+        Angle between the surface and the horizontal (degrees).
+    grazing:
+        Angle between the ray and the surface (degrees). 90 is a ray along the
+        normal.
+    sensitivity:
+        Horizontal distance (m) that the hit moves for 1 m of DEM height error. This
+        is a linear estimate, which is good while the hit stays in its cell. NaN when
+        the grazing angle is not positive, which can occur at a cell border.
+    """
+
+    normal: FloatArray
+    slope: FloatArray
+    grazing: FloatArray
+    sensitivity: FloatArray
 
 
 class Geolocator:
@@ -233,9 +298,7 @@ class Geolocator:
         that miss the terrain model then hit the ellipsoid grown by that
         height (``hit`` stays False for them).
         """
-        px = np.asarray(pixels, dtype=float)
-        if px.ndim == 0 or px.shape[-1] != 2:
-            raise ValueError("pixels must have shape (2,) or (..., 2)")
+        px = _as_pixels(pixels)
 
         # The rays have unit length, and they all start at the camera.
         dirs = pose.rays_to_ecef(_camera_rays(camera, px[..., 0], px[..., 1]))
@@ -333,6 +396,74 @@ class Geolocator:
             visible = visible & ~blocked
 
         return u, v, visible
+
+    def ground_sample_distance(
+        self,
+        camera: CameraModel,
+        pose: CameraPose,
+        pixels: ArrayLike,
+        *,
+        fallback_height: float | None = None,
+    ) -> tuple[FloatArray, FloatArray]:
+        """Ground distance (m) from each pixel to its right and to its lower neighbor.
+
+        ``pixels`` and ``fallback_height`` are the same as in :meth:`pixel_to_geo`.
+        Both arrays have the shape of the pixel batch. NaN where the pixel or its
+        neighbor misses. The distance is large where the neighbor sees terrain
+        behind a ridge.
+
+        This casts three rays for each pixel. For a whole image,
+        :meth:`GeoResult.ground_sample_distance` needs no new rays.
+        """
+        # One call for each pixel, its right neighbor and its lower neighbor.
+        offsets = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+        around = _as_pixels(pixels)[..., None, :] + offsets
+        ecef = self.pixel_to_geo(camera, pose, around, fallback_height=fallback_height).ecef
+        spacing = np.linalg.norm(ecef[..., 1:, :] - ecef[..., :1, :], axis=-1)
+
+        return spacing[..., 0], spacing[..., 1]
+
+    def hit_geometry(self, origins: CameraPose | ArrayLike, result: GeoResult) -> HitGeometry:
+        """Calculate the geometric properties of the ray-surface intersection point.
+
+        ``result`` comes from a method of this geolocator. ``origins`` is the camera
+        pose, or the ECEF ray origins of :meth:`rays_to_geo`.
+        """
+        if isinstance(origins, CameraPose):
+            origins = self.camera_position_ecef(origins)
+        o = np.asarray(origins, dtype=float)
+        if o.shape[-1:] != (3,):
+            raise ValueError("origins must be a CameraPose, or have shape (3,) or (..., 3)")
+
+        hit = result.hit
+        lat, lon = np.asarray(result.lat)[hit], np.asarray(result.lon)[hit]
+        normal = self.terrain.normal_at(lat, lon)
+
+        # The unit ray directions in the same local axes as the normals.
+        ray = result.ecef[hit] - np.broadcast_to(o, (*hit.shape, 3))[hit]
+        ray = rotate_to_enu(ray / np.linalg.norm(ray, axis=-1, keepdims=True), lat, lon)
+
+        # A height error dh moves the surface by dh * up along its normal, so the hit
+        # moves along the ray by dh * up / sin(grazing). The sensitivity is the
+        # horizontal part of that. At a cell border, a small error of the hit can put
+        # it on the next cell, which can face away from the ray.
+        up = normal[:, 2]
+        sin_grazing = -np.einsum("ij,ij->i", ray, normal)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            move = np.hypot(ray[:, 0], ray[:, 1]) * up / sin_grazing
+        move[~(sin_grazing > 1e-6)] = np.nan
+
+        def scatter(values: FloatArray) -> FloatArray:
+            out = np.full(hit.shape + values.shape[1:], np.nan)
+            out[hit] = values
+            return out
+
+        return HitGeometry(
+            normal=scatter(normal),
+            slope=scatter(np.degrees(np.arccos(np.minimum(up, 1.0)))),
+            grazing=scatter(np.degrees(np.arcsin(np.clip(sin_grazing, -1.0, 1.0)))),
+            sensitivity=scatter(move),
+        )
 
     # ---- Internals ----------------------------------------------------------
 

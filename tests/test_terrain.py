@@ -1,12 +1,15 @@
 import numpy as np
 import pytest
 from affine import Affine
+from pyproj import Transformer
 
 from conftest import (
     LAT0,
     LON0,
     UTM,
     ecef_reference,
+    enu_axes_reference,
+    geodetic_reference,
     hills,
     polar_terrain,
     utm_terrain,
@@ -58,6 +61,81 @@ def test_height_at_matches_posts(hills_terrain):
     lon, lat = t.grid_to_lonlat(10.5, 20.0)
     assert t.height_at(lat, lon) == pytest.approx(t.heights[20, 10:12].mean(), rel=1e-6)
     assert np.isnan(t.height_at(LAT0 + 5, LON0))
+
+
+def rough_terrain(kind, n=60):
+    """Random posts, so each cell has other slopes than its neighbors."""
+    h = np.random.default_rng(5).uniform(1000.0, 1040.0, (n, n)).astype(np.float32)
+    if kind == "wgs84":
+        return Terrain.from_array(h, hills()[1])
+    if kind == "polar":
+        half = n * 100.0 / 2
+        return Terrain.from_array(h, Affine(100.0, 0, -half, 0, -100.0, half), "EPSG:3413")
+
+    # A turned raster in the zone west of the point. Its grid north is about 4
+    # degrees away from true north there.
+    x, y = Transformer.from_crs("EPSG:4326", "EPSG:32612", always_xy=True).transform(LON0, LAT0)
+    turned = Affine.translation(x, y) * Affine.rotation(25.0) * Affine.scale(20.0, -30.0)
+    return Terrain.from_array(h, turned, "EPSG:32612")
+
+
+@pytest.mark.parametrize("kind", ["wgs84", "utm", "polar"])
+def test_normal_matches_the_slope_of_the_surface(kind):
+    # The middle of the polar raster is the pole itself, where longitude is singular.
+    ter = rough_terrain(kind)
+    x, y = np.random.default_rng(6).uniform(0, 58, (2, 12)) // 1 + 0.5
+    x[0], y[0] = 29.5, 29.5
+    lon, lat = ter.grid_to_lonlat(x, y)
+    if kind == "polar":
+        assert lat[0] == pytest.approx(90.0, abs=1e-9)
+
+    # Measure the slopes with steps of 0.2 m to the east and to the north by PROJ.
+    # They stay in the cell of the point.
+    slopes = []
+    for la, lo in zip(lat, lon):
+        axes = enu_axes_reference(la, lo)[:2]
+        here = ecef_reference(la, lo, float(ter.height_at(la, lo)))
+        ends = [ter.height_at(*geodetic_reference(here + s * axes)[:2]) for s in (0.2, -0.2)]
+        slopes.append((ends[0] - ends[1]) / 0.4)
+    east, north = np.array(slopes).T
+    want = np.stack([-east, -north, np.ones(len(x))], axis=-1)
+    want /= np.linalg.norm(want, axis=-1, keepdims=True)
+
+    assert np.degrees(np.arccos(want[:, 2])).max() > 10
+    np.testing.assert_allclose(ter.normal_at(lat, lon), want, atol=1e-5)
+    np.testing.assert_allclose(ter.normal_at(lat[1], lon[1]), want[1], atol=1e-5)
+
+
+@pytest.mark.parametrize("smooth", [False, True])
+def test_each_cell_with_data_has_a_normal(smooth):
+    # One post without data makes four holes. The points are in all the other cells,
+    # also in those at the raster edge.
+    h, tr = hills(rows=12, cols=9)
+    h[5, 4] = np.nan
+    ter = Terrain.from_array(h, tr)
+    y, x = np.mgrid[0:11, 0:8] + 0.25
+    lon, lat = ter.grid_to_lonlat(x, y)
+    normal = ter.normal_at(lat, lon, smooth=smooth)
+    hole = np.zeros((11, 8), bool)
+    hole[4:6, 3:5] = True
+    np.testing.assert_array_equal(np.isnan(normal).any(axis=-1), hole)
+    np.testing.assert_allclose(np.linalg.norm(normal[~hole], axis=-1), 1.0)
+
+    assert np.isnan(ter.normal_at(LAT0 + 5, LON0, smooth=smooth)).all()
+
+
+def test_smooth_normal_has_no_jump_between_cells(hills_terrain):
+    ter = rough_terrain("wgs84")
+    x = np.arange(5, 50) + np.array([[-1e-6], [1e-6]])
+    lon, lat = ter.grid_to_lonlat(x, 20.3)
+    jump = np.abs(np.diff(ter.normal_at(lat, lon), axis=0)).max()
+    assert jump > 0.1
+    assert np.abs(np.diff(ter.normal_at(lat, lon, smooth=True), axis=0)).max() < 1e-5 * jump
+
+    # On smooth terrain, both normals are almost the same.
+    lat, lon = LAT0 + np.linspace(-0.1, 0.1, 50), LON0 + np.linspace(-0.2, 0.2, 50)
+    exact = hills_terrain.normal_at(lat, lon)
+    np.testing.assert_allclose(hills_terrain.normal_at(lat, lon, smooth=True), exact, atol=0.02)
 
 
 def test_from_file_and_bounds(tmp_path):

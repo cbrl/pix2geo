@@ -5,7 +5,28 @@ from __future__ import annotations
 import numpy as np
 from numpy.typing import DTypeLike, NDArray
 
-from ._typing import ArrayLike, FloatArray, IntArray
+from ._typing import ArrayLike, BoolArray, FloatArray, IntArray
+
+
+def _find_cells(
+    shape: tuple[int, ...], x: FloatArray, y: FloatArray
+) -> tuple[BoolArray, IntArray, IntArray, FloatArray, FloatArray]:
+    """The cell of each point, and the position of the point in it.
+
+    Returns ``(ok, i, j, u, v)``. ``ok`` is True for the points on the grid, and the
+    other arrays have one entry for each of these. ``(i, j)`` is the row and the
+    column of the cell. ``u`` and ``v`` go from 0 to 1 along x and y.
+    """
+    rows, cols = shape
+    ok = np.asarray((x >= 0) & (x <= cols - 1) & (y >= 0) & (y <= rows - 1))
+    xs, ys = x[ok], y[ok]
+
+    # A point on the last row or column goes into the last cell, so the clamp
+    # keeps i + 1 and j + 1 in the grid.
+    j = np.minimum(np.floor(xs).astype(np.int64), max(cols - 2, 0))
+    i = np.minimum(np.floor(ys).astype(np.int64), max(rows - 2, 0))
+
+    return ok, i, j, xs - j, ys - i
 
 
 def bilinear_sample(grid: NDArray[np.floating], x: ArrayLike, y: ArrayLike) -> FloatArray:
@@ -15,31 +36,14 @@ def bilinear_sample(grid: NDArray[np.floating], x: ArrayLike, y: ArrayLike) -> F
     centers. Points outside ``[0, cols-1] x [0, rows-1]`` give NaN. NaN
     values in ``grid`` propagate into the result.
     """
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-
-    rows, cols = grid.shape
-    out = np.full(np.broadcast(x, y).shape, np.nan)
-
-    x, y = np.broadcast_arrays(x, y)
-
-    ok = (x >= 0) & (x <= cols - 1) & (y >= 0) & (y <= rows - 1)
+    x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+    out = np.full(x.shape, np.nan)
+    ok, i, j, u, v = _find_cells(grid.shape, x, y)
     if not ok.any():
         return out
 
-    xs = x[ok]
-    ys = y[ok]
-
-    # The cell (i, j) that holds each point. A point on the last row or column
-    # goes into the last cell, so the clamp keeps i + 1 and j + 1 in the grid.
-    j = np.minimum(np.floor(xs).astype(np.int64), max(cols - 2, 0))
-    i = np.minimum(np.floor(ys).astype(np.int64), max(rows - 2, 0))
-
-    # The position of the point in its cell, from 0 to 1.
-    u = xs - j
-    v = ys - i
-
     # The far corner of the cell. The clamp is for a grid with one row or column.
+    rows, cols = grid.shape
     j1 = np.minimum(j + 1, cols - 1)
     i1 = np.minimum(i + 1, rows - 1)
 
@@ -49,6 +53,51 @@ def bilinear_sample(grid: NDArray[np.floating], x: ArrayLike, y: ArrayLike) -> F
     out[ok] = top * (1 - v) + bottom * v
 
     return out
+
+
+def bilinear_gradient(
+    grid: NDArray[np.floating], x: ArrayLike, y: ArrayLike
+) -> tuple[FloatArray, FloatArray]:
+    """The change of the bilinear surface for one grid step along x, and along y.
+
+    These are the exact derivatives in each point's cell. The derivatives jump
+    at the border between two cells. A point there uses the cell on its right,
+    or the cell below it. ``grid`` needs at least 2 x 2 posts. The coordinates
+    and the NaN results are the same as in :func:`bilinear_sample`.
+    """
+    x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+    along_x = np.full(x.shape, np.nan)
+    along_y = np.full(x.shape, np.nan)
+    ok, i, j, u, v = _find_cells(grid.shape, x, y)
+
+    # The posts of the cell. The names are for a raster with north at the top.
+    nw, ne = grid[i, j].astype(float), grid[i, j + 1].astype(float)
+    sw, se = grid[i + 1, j].astype(float), grid[i + 1, j + 1].astype(float)
+
+    # The slope along each axis changes linearly between the two edges of the cell.
+    along_x[ok] = (ne - nw) * (1 - v) + (se - sw) * v
+    along_y[ok] = (sw - nw) * (1 - u) + (se - ne) * u
+
+    return along_x, along_y
+
+
+def smooth_gradient(
+    grid: NDArray[np.floating], x: ArrayLike, y: ArrayLike
+) -> tuple[FloatArray, FloatArray]:
+    """The mean change for one grid step, from one step before to one step after each point.
+
+    This has no jumps at the cell borders, unlike :func:`bilinear_gradient`. A point
+    without data one step away uses the gradient of its cell.
+    """
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    along_x = (bilinear_sample(grid, x + 1.0, y) - bilinear_sample(grid, x - 1.0, y)) / 2.0
+    along_y = (bilinear_sample(grid, x, y + 1.0) - bilinear_sample(grid, x, y - 1.0)) / 2.0
+
+    cell_x, cell_y = bilinear_gradient(grid, x, y)
+    along_x = np.where(np.isnan(along_x), cell_x, along_x)
+    along_y = np.where(np.isnan(along_y), cell_y, along_y)
+
+    return along_x, along_y
 
 
 def upsample_bilinear(

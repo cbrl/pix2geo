@@ -129,7 +129,7 @@ def test_border_and_grid():
     np.testing.assert_allclose(grid.mean(axis=0), [CAM.cx, CAM.cy])
 
 
-def test_cast_detail(session):
+def test_cast_detail(session, geo):
     res = session.cast(view(pixels=PIXELS, grid=0))
     pick = res["picks"][0]
 
@@ -138,6 +138,13 @@ def test_cast_detail(session):
     assert 0 < pick["grazing"] < 90
     assert pick["sensitivity"] > 0
     assert pick["depression"] == pytest.approx(40.0, abs=5.0)
+
+    # The values come from the library.
+    q = geo.hit_geometry(POSE, geo.pixel_to_geo(CAM, POSE, PIXELS[0]))
+    for name in ("slope", "grazing", "sensitivity"):
+        assert pick[name] == pytest.approx(float(getattr(q, name)), abs=1e-3)
+    gsd = geo.ground_sample_distance(CAM, POSE, PIXELS[0])
+    np.testing.assert_allclose(pick["gsd"], gsd, atol=1e-4)
 
     # The image center, and the geodesic path through the three picks.
     assert res["center"]["u"] == CAM.cx
@@ -278,7 +285,12 @@ def test_image_layers(session, geo):
     )
     status = np.frombuffer(base64.b64decode(res["layers"]["status"]["data"]), np.uint8)
     np.testing.assert_array_equal(status, expected.hit.ravel().astype(np.uint8))
-    assert np.nanmin(f32(res["layers"]["gsd"]["data"])) > 0
+    gsd = np.sqrt(np.prod(expected.ground_sample_distance(16), axis=0))
+    np.testing.assert_allclose(f32(res["layers"]["gsd"]["data"]), gsd.ravel(), rtol=1e-6)
+    q = geo.hit_geometry(POSE, expected)
+    np.testing.assert_allclose(
+        f32(res["layers"]["sensitivity"]["data"]), q.sensitivity.ravel(), rtol=1e-6
+    )
     shade = f32(res["layers"]["shade"]["data"])
     assert np.nanmin(shade) >= 0 and np.nanmax(shade) <= 1
 

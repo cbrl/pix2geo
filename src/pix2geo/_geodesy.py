@@ -174,6 +174,23 @@ def ecef_to_geodetic(points: ArrayLike) -> tuple[FloatArray, FloatArray, FloatAr
     return lat, lon, h
 
 
+def rotate_to_enu(vectors: ArrayLike, lat: ArrayLike, lon: ArrayLike) -> FloatArray:
+    """Rotate ECEF vectors ``(..., 3)`` into the east, north and up axes at each point.
+
+    ``lat`` and ``lon`` have the batch shape of ``vectors``, or one value for all.
+    """
+    vec = np.asarray(vectors, float)
+    x, y, z = vec[..., 0], vec[..., 1], vec[..., 2]
+    phi, lam = np.radians(lat), np.radians(lon)
+    sp, cp = np.sin(phi), np.cos(phi)
+    sl, cl = np.sin(lam), np.cos(lam)
+
+    # The horizontal part away from the polar axis, in the meridian plane.
+    out = cl * x + sl * y
+
+    return np.stack([cl * y - sl * x, cp * z - sp * out, cp * out + sp * z], axis=-1)
+
+
 def ray_ellipsoid_intersection(
     origin: ArrayLike,
     direction: ArrayLike,
