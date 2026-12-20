@@ -1,3 +1,8 @@
+import threading
+import warnings
+from dataclasses import dataclass, make_dataclass
+from typing import NamedTuple
+
 import numpy as np
 import pytest
 from affine import Affine
@@ -16,6 +21,7 @@ from conftest import (
 )
 from pix2geo import (
     CameraIntrinsics,
+    CameraModel,
     CameraPose,
     Geolocator,
     RayStatus,
@@ -462,3 +468,117 @@ def test_raster_that_holds_a_pole(backend_name, crs, pole):
         res = geo.pixel_to_geo(CAM, pose, [(0, 0), CENTER, (639, 479)])
         assert res.hit.all()
         np.testing.assert_allclose(res.alt, ter.height_at(res.lat, res.lon), atol=0.02)
+
+
+# ---- Other camera models ----------------------------------------------------
+
+
+@dataclass
+class Fisheye:
+    """An equidistant fisheye: the distance from the image center is f times the angle."""
+
+    width: int
+    height: int
+    f: float  # pixels per radian
+
+    def pixel_to_ray(self, u, v):
+        x, y = u - (self.width - 1) / 2, v - (self.height - 1) / 2
+        angle, side = np.hypot(x, y) / self.f, np.arctan2(y, x)
+        angle = np.where(angle <= np.pi, angle, np.nan)
+        across = np.sin(angle)
+        return np.stack([across * np.cos(side), across * np.sin(side), np.cos(angle)], axis=-1)
+
+    def ray_to_pixel(self, rays):
+        x, y, z = np.moveaxis(rays, -1, 0)
+        r, side = self.f * np.arctan2(np.hypot(x, y), z), np.arctan2(y, x)
+        return r * np.cos(side) + (self.width - 1) / 2, r * np.sin(side) + (self.height - 1) / 2
+    
+
+def test_a_pixel_without_a_ray_is_invalid(backend_name):
+    # The image circle of a full sphere touches the image edges, not the corners.
+    cam = Fisheye(401, 401, f=200 / np.pi)
+    geo = Geolocator(flat_terrain(), backend=backend_name)
+    pose = CameraPose.from_euler(LAT0, LON0, 1000.0, yaw=0, pitch=-90, roll=0)
+    res = geo.pixel_to_geo(cam, pose, [(0, 0), (200, 200), (200, 0.5)])
+    assert res.status.tolist() == [RayStatus.INVALID, RayStatus.HIT, RayStatus.SKY]
+
+
+def test_grid_rays_follow_a_changed_camera(hills_terrain):
+    geo = Geolocator(hills_terrain, backend="python")
+    pose = CameraPose.from_euler(LAT0, LON0, 2500.0, yaw=60, pitch=-90, roll=0)
+
+    # An object with the default hash, and a mutable dataclass without a hash.
+    class Plain(Fisheye):
+        __eq__ = object.__eq__
+        __hash__ = object.__hash__
+
+    for kind in (Plain, Fisheye):
+        cam = kind(40, 40, f=30.0)
+        wide = geo.image_to_geo(cam, pose, step=8).range
+        cam.f = 60.0
+        narrow = geo.image_to_geo(cam, pose, step=8).range
+        assert narrow[0, 0] < 0.9 * wide[0, 0]
+
+    # A frozen dataclass hashes by value, so equal cameras compute the grid once.
+    # Named tuples of different types can be equal, but they do not share a grid.
+    calls = []
+
+    def pixel_to_ray(self, u, v):
+        calls.append(self)
+        return Fisheye(40, 40, self.f * self.scale).pixel_to_ray(u, v)
+
+    fields = [("width", int), ("height", int), ("f", float)]
+    frozen = make_dataclass(
+        "Frozen", fields, frozen=True, namespace={"pixel_to_ray": pixel_to_ray, "scale": 1.0}
+    )
+    for _ in range(2):
+        geo.image_to_geo(frozen(40, 40, 30.0), pose, step=8)
+    assert len(calls) == 1
+
+    ranges = []
+    for scale in (1.0, 2.0):
+        body = {"pixel_to_ray": pixel_to_ray, "scale": scale}
+        kind = type("Tuple", (NamedTuple("Fields", fields),), body)
+        ranges.append(geo.image_to_geo(kind(40, 40, 30.0), pose, step=8).range[0, 0])
+    assert ranges[1] < 0.9 * ranges[0]
+
+
+# ---- Threads ----------------------------------------------------------------
+
+
+def test_threads_share_a_geolocator(backend_name):
+    # Each thread has its own view. The terrain is new for the threads, so its lookup
+    # tables and its device copy are made while they run.
+    n_rays = 40 if backend_name == "python" else 4000
+    rng = np.random.default_rng(4)
+    pixels = rng.uniform(0, 479, (n_rays, 2))
+    poses = [
+        CameraPose.from_euler(LAT0, LON0, 2000.0 + 100 * k, yaw=50 * k, pitch=-40, roll=0)
+        for k in range(6)
+    ]
+    ref = Geolocator(utm_terrain(300), backend=backend_name)
+    want = [ref.pixel_to_geo(CAM, pose, pixels) for pose in poses]
+
+    geo = Geolocator(utm_terrain(300), backend=backend_name)
+    start = threading.Barrier(len(poses))
+    errors = []
+
+    def work(k):
+        try:
+            start.wait()
+            for _ in range(2 if backend_name == "python" else 20):
+                res = geo.pixel_to_geo(CAM, poses[k], pixels)
+                for name in ("lat", "lon", "alt", "range", "status"):
+                    np.testing.assert_array_equal(getattr(res, name), getattr(want[k], name))
+        except BaseException as exc:
+            errors.append(exc)
+
+    # The calls must not change the warning filters, which all the threads share.
+    filters = list(warnings.filters)
+    threads = [threading.Thread(target=work, args=(k,)) for k in range(len(poses))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert warnings.filters == filters

@@ -275,6 +275,49 @@ print(len(stats.cache_hits), len(stats.cache_misses))
     assert files[0] == files[1]
 
 
+def test_numba_threads_with_the_workqueue_layer():
+    # Numba uses this layer on systems without TBB and OpenMP. It stops the process
+    # when two parallel kernels run at the same time.
+    pytest.importorskip("numba")
+    script = """
+import threading
+import numba
+import numpy as np
+from affine import Affine
+from pix2geo import Terrain, get_backend
+
+terrain = Terrain.from_array(np.zeros((64, 64), np.float32), Affine(1e-3, 0, 0, 0, -1e-3, 0.064))
+backend = get_backend("numba")
+orig = np.array([[6.4e6, 3e3, 3e3]])
+dirs = np.tile([-1.0, 0.0, 0.0], (5000, 1))
+start = threading.Barrier(4)
+results = []
+
+# The threads also make the first call, in which Numba chooses its layer.
+def work():
+    start.wait()
+    for _ in range(50):
+        results.append(backend.trace_rays(terrain, orig, dirs))
+
+threads = [threading.Thread(target=work) for _ in range(4)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+want = backend.trace_rays(terrain, orig, dirs)
+same = sum(np.array_equal(res, want, equal_nan=True) for res in results)
+print(numba.threading_layer(), same, int(want[4].min()))
+"""
+    env = {
+        **os.environ,
+        "NUMBA_THREADING_LAYER": "workqueue",
+        "PYTHONPATH": str(Path(_kernel.__file__).parents[2]),
+    }
+    run = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.split() == ["workqueue", "200", str(int(RayStatus.HIT))]
+
+
 def test_host_bowring_matches_true_coordinates():
     # From 500 m below the surface up to 1000 km above it. NaN points stay NaN.
     rng = np.random.default_rng(6)

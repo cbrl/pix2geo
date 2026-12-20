@@ -1,4 +1,7 @@
-"""Camera intrinsics: pixel <-> ray conversion in the camera optical frame.
+"""Camera models: pixel <-> ray conversion in the camera optical frame.
+
+:class:`CameraModel` is the protocol that the geolocator needs, and
+:class:`CameraIntrinsics` is the pinhole model with OpenCV lens distortion.
 
 The camera optical frame follows the OpenCV convention:
 
@@ -17,12 +20,61 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
+from typing import Protocol, runtime_checkable
 
 import numpy as np
 
 from ._typing import ArrayLike, BoolArray, FloatArray
 
-__all__ = ["CameraIntrinsics"]
+__all__ = ["CameraIntrinsics", "CameraModel"]
+
+
+@runtime_checkable
+class CameraModel(Protocol):
+    """The protocol for a camera given to the geolocator.
+
+    :class:`CameraIntrinsics` is this library's pinhole camera model. A custom
+    class can implement another lens, such as a fisheye. Rays are in the camera
+    optical frame, and pixels follow the pixel-center convention (see the module
+    doc).
+
+    :meth:`~pix2geo.Geolocator.image_to_geo` caches a camera's rays if the camera
+    class hashes by value (e.g. a frozen dataclass), for the next frame. Other
+    types have their rays computed again on each call.
+    """
+
+    @property
+    def width(self) -> int:
+        """Image width in pixels."""
+        ...
+
+    @property
+    def height(self) -> int:
+        """Image height in pixels."""
+        ...
+
+    def pixel_to_ray(self, u: FloatArray, v: FloatArray) -> FloatArray:
+        """Unit ray directions of the pixels, shape ``(..., 3)``.
+
+        ``u`` and ``v`` have the same shape ``(...)``. A pixel without a ray gives NaN.
+        """
+        ...
+
+    def ray_to_pixel(self, rays: FloatArray) -> tuple[FloatArray, FloatArray]:
+        """The pixel coordinates ``(u, v)`` of directions of any length, shape ``(..., 3)``.
+
+        A direction that the lens cannot see gives NaN. For a pinhole camera, this
+        is each direction behind the camera.
+        """
+        ...
+
+
+def in_image(camera: CameraModel, u: ArrayLike, v: ArrayLike) -> BoolArray:
+    """True where a pixel coordinate is inside the image area. NaN is outside."""
+    u = np.asarray(u, dtype=float)
+    v = np.asarray(v, dtype=float)
+
+    return (u >= -0.5) & (u <= camera.width - 0.5) & (v >= -0.5) & (v <= camera.height - 0.5)
 
 
 def _as_dist(dist: Sequence[float] | None) -> tuple[float, ...]:
@@ -464,7 +516,4 @@ class CameraIntrinsics:
 
     def contains(self, u: ArrayLike, v: ArrayLike) -> BoolArray:
         """True where a pixel coordinate is inside the image area."""
-        u = np.asarray(u, dtype=float)
-        v = np.asarray(v, dtype=float)
-
-        return (u >= -0.5) & (u <= self.width - 0.5) & (v >= -0.5) & (v <= self.height - 0.5)
+        return in_image(self, u, v)

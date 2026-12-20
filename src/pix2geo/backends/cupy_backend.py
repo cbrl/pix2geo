@@ -26,9 +26,8 @@ change (also 1 mm of DEM noise) moves its hit far.
 from __future__ import annotations
 
 import math
+import threading
 import warnings
-from collections.abc import Generator
-from contextlib import contextmanager
 from functools import cache
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -73,32 +72,25 @@ CUPY_MATH = cast(
 #: Threads in one block.
 BLOCK = 128
 
+# Only one Python thread uses the kernel at a time.
+_LOCK = threading.Lock()
+
 
 def _identity(func: _F) -> _F:
     return func
-
-
-@contextmanager
-def _quiet_jit() -> Generator[None]:
-    """Hide two ``cupyx.jit`` warnings that do not apply to this backend.
-
-    Each ``rawkernel()`` call warns that ``cupyx.jit`` is experimental. The
-    compiler warns about each decorator whose source text does not contain
-    "rawkernel", such as ``@_global_function``.
-    """
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "cupyx.jit.rawkernel is experimental", FutureWarning)
-        warnings.filterwarnings("ignore", "Decorator .* may not supported in JIT", RuntimeWarning)
-        yield
 
 
 # The "cuda" mode follows the C++ type rules. A float literal then has the type
 # of the other operand, so the float32 walk stays float32 and the float64 math
 # stays float64. The "numpy" mode would make each literal float64. A variable
 # keeps the type of its first value: a later value of another type is an error.
-with _quiet_jit():
+#
+# Each rawkernel() call warns that cupyx.jit is experimental. The filter is only
+# here and not around the kernel calls, because catch_warnings is not thread-safe.
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", "cupyx.jit.rawkernel is experimental", FutureWarning)
     _device_function = cast(Decorator, jit.rawkernel(device=True, mode="cuda"))
-    _global_function = jit.rawkernel(mode="cuda")
+    _global_rawkernel = jit.rawkernel(mode="cuda")
 
 # This backend does not use the trace_rays of the shared kernel, because it has
 # a prange loop. The kernel below replaces it.
@@ -106,7 +98,8 @@ kernels = build_kernels(_device_function, _identity, range, CUPY_MATH, cp.float3
 trace_ray = kernels.trace_ray
 
 
-@_global_function
+# cupyx.jit warns about a decorator without "rawkernel" in its name.
+@_global_rawkernel
 def trace_rays_kernel(
     hgt: cp.ndarray,
     pyr: cp.ndarray,
@@ -167,17 +160,16 @@ def _launch(
 
     # The first call with new argument types compiles the kernel.
     out = cp.empty((N_OUT, n), dtype=cp.float64)
-    with _quiet_jit():
-        trace_rays_kernel(
-            (blocks,),
-            (BLOCK,),
-            (
-                dev["hgt"], dev["pyr"], dev["offs"], dev["shp"], dev["params"],
-                dev["lut_x"], dev["lut_y"], cp.asarray(limits),
-                cp.asarray(orig), cp.asarray(dirs),
-                _stacks(blocks * BLOCK, num_levels), out,
-            ),
-        )  # fmt: skip
+    trace_rays_kernel(
+        (blocks,),
+        (BLOCK,),
+        (
+            dev["hgt"], dev["pyr"], dev["offs"], dev["shp"], dev["params"],
+            dev["lut_x"], dev["lut_y"], cp.asarray(limits),
+            cp.asarray(orig), cp.asarray(dirs),
+            _stacks(blocks * BLOCK, num_levels), out,
+        ),
+    )  # fmt: skip
 
     return out
 
@@ -203,8 +195,9 @@ def check_usable() -> None:
         "lut_y": cp.zeros((2, 2)),
     }
     one_ray = np.zeros((1, 3))
-    _launch(dev, 1, one_ray, one_ray, np.zeros(N_LIMITS))
-    cp.cuda.Device().synchronize()
+    with _LOCK:
+        _launch(dev, 1, one_ray, one_ray, np.zeros(N_LIMITS))
+        cp.cuda.Device().synchronize()
 
 
 def _device_terrain(terrain: Terrain) -> dict[str, cp.ndarray]:
@@ -237,7 +230,8 @@ def trace_rays(
     if len(dirs) == 0:
         return np.empty((N_OUT, 0))
 
-    dev = _device_terrain(terrain)
-    out = _launch(dev, terrain.pyramid.num_levels, orig, dirs, limits)
-
-    return cp.asnumpy(out)
+    # The copy to the host waits for the kernel, and for the upload before it.
+    with _LOCK:
+        dev = _device_terrain(terrain)
+        out = _launch(dev, terrain.pyramid.num_levels, orig, dirs, limits)
+        return cp.asnumpy(out)

@@ -7,8 +7,10 @@ compile time.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable, Iterable
-from typing import TYPE_CHECKING, cast
+from contextlib import AbstractContextManager, nullcontext
+from typing import TYPE_CHECKING, Any, cast
 
 import numba
 
@@ -31,6 +33,25 @@ kernels = build_kernels(
 # this load between the threads.
 CHUNK_SIZE = 64
 
+_LOCK = threading.Lock()
+
+
+def _kernel_lock() -> AbstractContextManager[Any]:
+    """The lock to hold during a kernel call, if needed.
+
+    Numba's "workqueue" threading layer stops the whole process when two threads
+    run parallel kernels at the same time. Numba uses it on systems without TBB
+    and OpenMP. The other layers permit this.
+    """
+    # Numba chooses the layer in the first parallel call. Before that, it can be
+    # any of them.
+    try:
+        layer = numba.threading_layer()
+    except ValueError:
+        return _LOCK
+
+    return _LOCK if layer == "workqueue" else nullcontext()
+
 
 def trace_rays(
     terrain: Terrain,
@@ -39,5 +60,5 @@ def trace_rays(
     limits: RayLimits,
 ) -> FloatArray:
     """Run the kernel. See :meth:`pix2geo.backends.Backend.trace_rays`."""
-    with numba.parallel_chunksize(CHUNK_SIZE):
+    with _kernel_lock(), numba.parallel_chunksize(CHUNK_SIZE):
         return run_cpu_kernel(kernels.trace_rays, terrain, orig, dirs, limits)

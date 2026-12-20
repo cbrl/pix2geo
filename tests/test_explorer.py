@@ -4,8 +4,10 @@ import json
 import shutil
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.request
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -321,6 +323,69 @@ def test_settings(hills_terrain):
 
     with pytest.raises(ValueError):
         session.settings({"backend": "nope"})
+
+
+def test_requests_in_threads(session, monkeypatch):
+    # Four mesh sizes and a cache of three, so the threads remove the meshes of each other.
+    # The nadir view makes SciPy warn, and the session hides this warning.
+    nadir = CameraPose.from_euler(LAT0, LON0, 2500.0, yaw=0, pitch=-90, roll=0)
+    want = session.cast(view(nadir, pixels=PIXELS))["picks"]
+    filters = list(warnings.filters)
+    errors = []
+
+    # The threads change places while the warning is hidden.
+    euler = CameraPose.euler
+    monkeypatch.setattr(CameraPose, "euler", lambda pose: time.sleep(1e-3) or euler(pose))
+
+    def work(k):
+        try:
+            for i in range(10):
+                mesh = session.terrain_mesh({"size": 10 + (i + k) % 4})
+                assert mesh["rows"] <= 13
+                assert session.cast(view(nadir, pixels=PIXELS))["picks"] == want
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(k,)) for k in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors
+    assert len(session._meshes) == 3
+    assert warnings.filters == filters
+
+
+def test_a_slow_request_does_not_stop_the_others(session, monkeypatch):
+    server = make_server(session, port=0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    running, finish = threading.Event(), threading.Event()
+
+    def slow(session, req):
+        running.set()
+        return {"finished": finish.wait(10)}
+
+    monkeypatch.setitem(pix2geo.explorer.server._ROUTES, "benchmark", slow)
+    out = []
+
+    def post():
+        with urllib.request.urlopen(server.url + "api/benchmark", data=b"{}") as r:
+            out.append(json.loads(r.read()))
+
+    thread = threading.Thread(target=post)
+    try:
+        thread.start()
+        assert running.wait(10)
+        with urllib.request.urlopen(server.url + "api/session", timeout=5) as r:
+            assert json.loads(r.read())["origin"]["lat"] == LAT0
+        assert not out
+        finish.set()
+        thread.join()
+        assert out == [{"finished": True}]
+    finally:
+        finish.set()
+        server.shutdown()
+        server.server_close()
 
 
 def test_http_server(session):

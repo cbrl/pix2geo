@@ -17,6 +17,9 @@ Each backend lives in the module ``<name>_backend``, which has a function
 ``trace_rays(terrain, orig, dirs, limits)`` and optionally
 ``check_usable()``, which raises an exception when the backend cannot run.
 
+Many Python threads can use the backends at the same time. CuPy runs one ray
+batch at a time, and so does Numba with its ``workqueue`` threading layer.
+
 Set ``PIX2GEO_DISABLE_NUMBA=1`` or ``PIX2GEO_DISABLE_CUPY=1`` to hide a
 backend, for example to test the fallback.
 

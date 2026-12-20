@@ -2,7 +2,7 @@
 
 Pipeline
 --------
-1. The camera intrinsics turn each pixel into a unit ray in the camera frame.
+1. The camera model turns each pixel into a unit ray in the camera frame.
 2. The camera pose rotates the ray into ECEF. The ray starts at the camera
    ECEF position.
 3. The backend kernel clips each ray to the height band of the terrain
@@ -16,16 +16,17 @@ Pipeline
 
 from __future__ import annotations
 
+from collections.abc import Hashable
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
 from ._geodesy import ecef_to_geodetic, geodetic_to_ecef, ray_ellipsoid_intersection
 from ._typing import ArrayLike, BoolArray, FloatArray, StatusArray
 from .backends import Backend, get_backend
-from .camera import CameraIntrinsics
+from .camera import CameraModel, in_image
 from .geoid import SupportsUndulation
 from .pose import CameraPose
 from .status import RayStatus
@@ -34,21 +35,60 @@ from .terrain import Terrain
 __all__ = ["GeoResult", "Geolocator", "pixel_to_geo"]
 
 
-@lru_cache(maxsize=2)
-def _image_rays(camera: CameraIntrinsics, step: int) -> FloatArray:
-    """The read-only camera-frame rays of the pixel grid of :meth:`Geolocator.image_to_geo`.
+def _camera_rays(camera: CameraModel, u: FloatArray, v: FloatArray) -> FloatArray:
+    """The camera-frame rays of some pixels, with a check of what the camera gives."""
+    rays = np.asarray(camera.pixel_to_ray(u, v), dtype=float)
+    if rays.shape != (*u.shape, 3):
+        raise ValueError(
+            f"pixel_to_ray gave the shape {rays.shape} for pixels of shape {u.shape}; "
+            "it must add one axis of length 3"
+        )
 
-    The rays depend only on the camera and the step, so a video with one
-    camera computes them once. This matters most with lens distortion, where
-    the inversion is the slowest host step. The cache keeps the last two grids.
-    """
+    # Non-unit rays give the wrong range. A sample of the rays is usually enough
+    # to identify a camera that doesn't normalize them. NaN means "no ray", and
+    # it compares False.
+    sample = rays.reshape(-1, 3)[:: 1 + rays.size // 3000]
+    if np.any(np.abs(np.einsum("ij,ij->i", sample, sample) - 1.0) > 1e-6):
+        raise ValueError("pixel_to_ray must give unit vectors")
+
+    return rays
+
+
+def _grid_rays(camera: CameraModel, step: int) -> FloatArray:
+    """The read-only camera-frame rays of the pixel grid of :meth:`Geolocator.image_to_geo`."""
     u = np.arange(0, camera.width, step, dtype=float)
     v = np.arange(0, camera.height, step, dtype=float)
     uu, vv = np.meshgrid(u, v)
-    rays = camera.pixel_to_ray(uu, vv)
+
+    # The view leaves an array that the camera keeps writeable.
+    rays = _camera_rays(camera, uu, vv).view()
     rays.setflags(write=False)
 
     return rays
+
+
+# The rays depend only on the camera and the step, so a video with one camera
+# computes them once. This matters most with lens distortion, where the inversion
+# is the slowest host step. The cache keeps the last two grids. Cameras of
+# different types can be equal (named tuples), so the type is a part of the key.
+_cached_grid_rays = lru_cache(maxsize=2, typed=True)(_grid_rays)
+
+
+def _image_rays(camera: CameraModel, step: int) -> FloatArray:
+    """:func:`_grid_rays`, from the cache when the camera hashes by value.
+
+    The default hash of a class stays the same when a parameter changes, so it
+    would find old rays in the cache. A mutable dataclass has no hash, and a frozen
+    one with an array in a field raises an error.
+    """
+    if type(camera).__hash__ is object.__hash__:
+        return _grid_rays(camera, step)
+    try:
+        hash(camera)
+    except TypeError:
+        return _grid_rays(camera, step)
+
+    return _cached_grid_rays(cast(Hashable, camera), step)
 
 
 @dataclass
@@ -144,6 +184,11 @@ class Geolocator:
     batch_size:
         The largest number of rays in one kernel call. This limits the
         memory use for very large batches.
+
+    The ``camera`` of each method is a :class:`~pix2geo.CameraIntrinsics`, or any
+    object with the members of :class:`~pix2geo.CameraModel`.
+
+    Many threads can share one geolocator, because its methods do not change it.
     """
 
     def __init__(
@@ -176,7 +221,7 @@ class Geolocator:
 
     def pixel_to_geo(
         self,
-        camera: CameraIntrinsics,
+        camera: CameraModel,
         pose: CameraPose,
         pixels: ArrayLike,
         *,
@@ -193,14 +238,14 @@ class Geolocator:
             raise ValueError("pixels must have shape (2,) or (..., 2)")
 
         # The rays have unit length, and they all start at the camera.
-        dirs = pose.rays_to_ecef(camera.pixel_to_ray(px[..., 0], px[..., 1]))
+        dirs = pose.rays_to_ecef(_camera_rays(camera, px[..., 0], px[..., 1]))
         origin = self.camera_position_ecef(pose).reshape(1, 3)
 
         return self._locate(origin, dirs.reshape(-1, 3), px.shape[:-1], fallback_height)
 
     def image_to_geo(
         self,
-        camera: CameraIntrinsics,
+        camera: CameraModel,
         pose: CameraPose,
         step: int = 1,
         *,
@@ -209,7 +254,8 @@ class Geolocator:
         """Geolocate a regular grid of pixels over the whole image.
 
         The result has shape ``(ceil(height/step), ceil(width/step))``. The
-        camera-frame rays of the grid stay in a cache for the next frame.
+        camera-frame rays of the grid stay in a cache for the next frame, when
+        the camera hashes by value (see :class:`~pix2geo.CameraModel`).
         """
         rays = _image_rays(camera, int(step))
         dirs = pose.rays_to_ecef(rays)
@@ -247,7 +293,7 @@ class Geolocator:
 
     def geo_to_pixel(
         self,
-        camera: CameraIntrinsics,
+        camera: CameraModel,
         pose: CameraPose,
         lat: ArrayLike,
         lon: ArrayLike,
@@ -259,18 +305,18 @@ class Geolocator:
         """Project geographic points into the image.
 
         ``alt`` is the WGS84 ellipsoidal height. Returns ``(u, v, visible)``.
-        ``visible`` is True for points in front of the camera and inside the
-        image. With ``check_occlusion=True``, ``visible`` is also False when
-        the terrain blocks the line of sight by more than ``tolerance`` meters.
-        A line of sight that goes below the surface in a hole or beyond the DEM
-        edge is blocked too.
+        ``visible`` is True for points that the lens sees inside the image.
+        With ``check_occlusion=True``, ``visible`` is also False when the terrain
+        blocks the line of sight by more than ``tolerance`` meters. A line of
+        sight that goes below the surface in a hole or beyond the DEM edge is
+        blocked too.
         """
         # The line of sight from the camera to each point, in the camera frame.
         cam = self.camera_position_ecef(pose)
         vec = geodetic_to_ecef(lat, lon, alt) - cam
         vec_cam = pose.ecef_to_camera(vec)
         u, v = camera.ray_to_pixel(vec_cam)
-        visible = (vec_cam[..., 2] > 0) & camera.contains(u, v)
+        visible = in_image(camera, u, v)
 
         # Cast a ray only to the points in view. A ray that stops before the
         # point blocks it, also when it has no hit but is below the surface. A
@@ -347,7 +393,7 @@ class Geolocator:
 
 def pixel_to_geo(
     pixels: ArrayLike,
-    camera: CameraIntrinsics,
+    camera: CameraModel,
     pose: CameraPose,
     terrain: Terrain,
     *,

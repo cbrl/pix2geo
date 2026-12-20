@@ -13,7 +13,7 @@ Example
 
 from ._geodesy import ray_ellipsoid_intersection
 from .backends import Backend, BackendUnavailableError, available_backends, get_backend
-from .camera import CameraIntrinsics
+from .camera import CameraIntrinsics, CameraModel
 from .geoid import ConstantGeoid, GeoidModel, PyprojGeoid, RasterGeoid, resolve_geoid
 from .geolocator import Geolocator, GeoResult, pixel_to_geo
 from .pose import CAMERA_TO_BODY, CameraPose, euler_rotation
@@ -26,6 +26,7 @@ __version__ = "0.1.0"
 __all__ = [
     # Core pipeline
     "CameraIntrinsics",
+    "CameraModel",
     "CameraPose",
     "GeoResult",
     "Geolocator",

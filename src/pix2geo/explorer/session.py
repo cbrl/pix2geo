@@ -3,7 +3,8 @@
 Each public method of :class:`Session` takes the decoded JSON body of one
 request and returns a JSON-ready dict. The page owns the camera and the pose,
 and it sends them with each request. Thus the session keeps only the terrain,
-the geolocator and the fixed scene frame.
+the geolocator, the last meshes and the fixed scene frame. Many threads can call
+the methods at the same time.
 
 The scene frame is the local ENU frame of :mod:`._geometry`, with its origin
 on the ellipsoid below the first camera position. The origin does not move
@@ -17,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import math
+import threading
 import time
 import warnings
 from collections import OrderedDict
@@ -57,6 +59,10 @@ _MESH_CACHE = 3
 #: The pixel offsets to the right and the lower neighbor.
 _RIGHT = np.array([1.0, 0.0])
 _DOWN = np.array([0.0, 1.0])
+
+#: ``warnings.catch_warnings`` changes the filters of the whole process, so only one
+#: request at a time uses it.
+_WARNINGS_LOCK = threading.Lock()
 
 #: The camera-view layers of :meth:`Session.image`.
 _LAYERS = ("range", "height", "status", "gsd", "shade", "sensitivity")
@@ -119,6 +125,8 @@ class Session:
     ) -> None:
         if isinstance(geolocator, Terrain):
             geolocator = Geolocator(geolocator)
+        if not isinstance(camera, CameraIntrinsics):
+            raise TypeError("the page can draw only a CameraIntrinsics camera")
 
         self.terrain = geolocator.terrain
         self.geolocator = Geolocator(
@@ -143,6 +151,9 @@ class Session:
         self._geod = Geod(ellps="WGS84")
         self._utm: dict[int, Transformer] = {}
         self._meshes: OrderedDict[str, _Mesh] = OrderedDict()
+
+        # Held to change the geolocator or the meshes.
+        self._lock = threading.Lock()
         self._post_spacing = _post_spacing(self.terrain)
 
     # ---- Requests -----------------------------------------------------------
@@ -220,10 +231,11 @@ class Session:
             label = "Height above geoid"
 
         key = f"{c0}-{c1}-{r0}-{r1}-{step}"
-        self._meshes[key] = _Mesh(lat=lat, lon=lon, height=h, enu=enu)
-        self._meshes.move_to_end(key)
-        while len(self._meshes) > _MESH_CACHE:
-            self._meshes.popitem(last=False)
+        with self._lock:
+            self._meshes[key] = _Mesh(lat=lat, lon=lon, height=h, enu=enu)
+            self._meshes.move_to_end(key)
+            while len(self._meshes) > _MESH_CACHE:
+                self._meshes.popitem(last=False)
 
         ok = np.isfinite(h)
         return {
@@ -551,20 +563,21 @@ class Session:
 
     def settings(self, req: JSON) -> JSON:
         """Change the backend, the segment length or the largest range."""
-        geo = self.geolocator
-        backend = req.get("backend", geo.backend.name)
-        max_range = req.get("max_range", geo.max_range)
-        segment = float(req.get("max_segment_length", geo.max_segment_length))
+        # A request can change one setting, so the others must not change meanwhile.
+        with self._lock:
+            geo = self.geolocator
+            backend = req.get("backend", geo.backend.name)
+            max_range = req.get("max_range", geo.max_range)
+            segment = float(req.get("max_segment_length", geo.max_segment_length))
 
-        self.geolocator = Geolocator(
-            self.terrain,
-            backend,
-            max_segment_length=segment,
-            max_range=None if max_range in (None, "", 0) else float(max_range),
-            batch_size=geo.batch_size,
-        )
-
-        return self._settings_json()
+            self.geolocator = Geolocator(
+                self.terrain,
+                backend,
+                max_segment_length=segment,
+                max_range=None if max_range in (None, "", 0) else float(max_range),
+                batch_size=geo.batch_size,
+            )
+            return self._settings_json()
 
     def benchmark(self, req: JSON) -> JSON:
         """Time a full frame of the camera on each backend.
@@ -915,7 +928,7 @@ def _pose_json(pose: CameraPose) -> JSON:
     A nadir or zenith camera has no unique yaw and roll. SciPy then warns
     and sets the roll to zero, which is a valid answer.
     """
-    with warnings.catch_warnings():
+    with _WARNINGS_LOCK, warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         yaw, pitch, roll = (float(x) for x in pose.euler())
 

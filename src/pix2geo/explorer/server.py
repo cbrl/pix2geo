@@ -3,8 +3,8 @@
 The server uses only the standard library. ``GET /`` gives the page, ``GET
 /static/<name>`` its files, and ``GET /api/session`` the start state. Each
 ``POST /api/<name>`` calls one method of :class:`~.session.Session` with the
-JSON body. A lock runs one computation at a time, because the Numba
-backend must not run two parallel kernels at once.
+JSON body. Each request has its own thread, so a slow request does not stop
+the others.
 """
 
 from __future__ import annotations
@@ -66,7 +66,6 @@ class ExplorerServer(ThreadingHTTPServer):
     def __init__(self, address: tuple[str, int], session: Session) -> None:
         super().__init__(address, _Handler)
         self.session = session
-        self.lock = threading.Lock()
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         """Ignore a browser that closes its connection. Print the other errors."""
@@ -97,8 +96,7 @@ class _Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
         if path == "/api/session":
-            with self._server.lock:
-                self._send_json(self._server.session.info())
+            self._send_json(self._server.session.info())
             return
 
         if path in ("/", "/index.html"):
@@ -147,8 +145,7 @@ class _Handler(BaseHTTPRequestHandler):
 
         # Run the request. A bad request gives 400, a bug gives 500.
         try:
-            with self._server.lock:
-                result = route(self._server.session, body)
+            result = route(self._server.session, body)
         except _CLIENT_ERRORS as exc:
             self._send_error(HTTPStatus.BAD_REQUEST, _message(exc))
             return

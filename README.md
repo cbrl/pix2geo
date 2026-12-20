@@ -83,6 +83,38 @@ pixel centers, like in OpenCV, so the top-left image corner is `(-0.5, -0.5)`.
 
 The camera frame is the same optical frame as OpenCV: +X right, +Y down, +Z forward.
 
+### Other lens models
+
+`CameraIntrinsics` is a pinhole camera with OpenCV distortion. For another lens, such as a fisheye,
+write a class that implements the members of the `CameraModel` protocol.
+
+```python
+@dataclass(frozen=True)
+class Fisheye:
+    """Equidistant: the distance from the image center is f times the angle to the axis."""
+
+    width: int
+    height: int
+    f: float  # pixels per radian
+
+    def pixel_to_ray(self, u, v):  # unit vectors (..., 3) in the camera frame. NaN for no ray.
+        x, y = u - (self.width - 1) / 2, v - (self.height - 1) / 2
+        angle, side = np.hypot(x, y) / self.f, np.arctan2(y, x)
+        angle = np.where(angle <= np.pi, angle, np.nan)
+        across = np.sin(angle)
+        return np.stack([across * np.cos(side), across * np.sin(side), np.cos(angle)], axis=-1)
+
+    def ray_to_pixel(self, rays):  # (u, v) of directions of any length. NaN when not visible.
+        x, y, z = np.moveaxis(rays, -1, 0)
+        r, side = self.f * np.arctan2(np.hypot(x, y), z), np.arctan2(y, x)
+        return r * np.cos(side) + (self.width - 1) / 2, r * np.sin(side) + (self.height - 1) / 2
+
+res = geo.image_to_geo(Fisheye(2000, 2000, f=600.0), pose)
+```
+
+`image_to_geo` caches the camera-frame rays for the next frame when the camera can be hashed by
+value, such as a frozen dataclass. It computes them again on each call for other cameras.
+
 ### Orientation
 
 `CameraPose.from_euler` takes aerospace yaw, pitch and roll. These are intrinsic Z-Y'-X'' rotations
@@ -165,7 +197,7 @@ that dataset, so the loader does not close it.
 
 ## How it works
 
-1. The intrinsics turn each pixel into a unit ray in the camera frame. The pose rotates the ray
+1. The camera model turns each pixel into a unit ray in the camera frame. The pose rotates the ray
   into ECEF.
 2. The kernel clips each ray to the height band of the DEM with two ray / ellipsoid intersections.
   It also clips the ray to a sphere around the DEM. Empty space above the terrain and around the
@@ -218,6 +250,16 @@ the CPU and `cupyx.jit` compiles it to CUDA.
 Due to the significantly lower 64-bit performance on many GPUs (often 1/64 of 32-bit performance),
 the CuPy backend walks the quadtree in float32 and int32, with grid coordinates relative to each
 segment. The geodetic math stays float64, as ECEF coordinates in float32 have poor precision.
+
+### Threads
+
+Many Python threads can share one `Geolocator` and one `Terrain`.
+
+- The `cupy` backend runs one batch of rays at a time, so a small call can wait for a large one.
+- The `numba` backend does the same when Numba uses its `workqueue` threading layer. This layer is
+  used on systems without TBB or OpenMP. This layer aborts the process when two parallel functions
+  run at the same time. The library prevents this only for its own kernel. If other threads in your
+  program run their own parallel Numba functions, make sure that Numba can use TBB or OpenMP.
 
 ## Accuracy
 
