@@ -111,6 +111,7 @@ class Backend:
         *,
         max_range: float | None = None,
         max_segment_length: float = 500.0,
+        refraction: float = 0.0,
     ) -> FloatArray:
         """Find the first terrain hit on each ray.
 
@@ -120,6 +121,10 @@ class Backend:
         clips each ray to the height band of the terrain, to a sphere around
         the terrain, and to ``max_range``. It cuts the rest into equal segments
         of at most ``max_segment_length`` meters.
+
+        With a coefficient ``refraction`` above zero, the air bends the ray down from
+        this straight line. ``t`` is then the distance along the straight line. See
+        :class:`~pix2geo.Geolocator`.
 
         Returns a ``(5, n)`` array:
 
@@ -134,7 +139,7 @@ class Backend:
             terrain,
             np.ascontiguousarray(orig, dtype=np.float64),
             np.ascontiguousarray(dirs, dtype=np.float64),
-            make_ray_limits(terrain, max_range, max_segment_length),
+            make_ray_limits(terrain, max_range, max_segment_length, refraction),
         )
 
     def _trace_rays(

@@ -22,7 +22,7 @@ from affine import Affine
 
 from ..backends import BackendChoice
 from ..camera import CameraIntrinsics
-from ..cli import _geoid_arg
+from ..cli import _geoid_arg, _refraction_arg
 from ..geolocator import Geolocator
 from ..pose import AltRef, CameraPose
 from ..terrain import Terrain
@@ -133,6 +133,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="ellipsoidal height of the surface for rays that miss the DEM",
     )
+    sg.add_argument(
+        "--refraction",
+        type=_refraction_arg,
+        default=0.0,
+        metavar="K",
+        help="refraction coefficient of the air, such as 0.13 (default: 0, straight rays)",
+    )
     sg.add_argument("--rays", type=int, default=256, help="rays in the drawn fan")
     sg.add_argument("--terrain-size", type=int, default=512, help="drawn posts on each axis")
     sg.add_argument("--host", default="127.0.0.1")
@@ -162,7 +169,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     serve(
-        Geolocator(terrain, backend=args.backend),
+        Geolocator(terrain, backend=args.backend, refraction=args.refraction),
         _camera(args),
         pose,
         host=args.host,

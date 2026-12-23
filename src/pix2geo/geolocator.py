@@ -12,6 +12,9 @@ Pipeline
    point to latitude, longitude, and height. See
    :mod:`pix2geo.backends._kernel`.
 4. Rays that miss can hit a fallback ellipsoid instead.
+
+With a refraction coefficient, the air bends each ray down a little. See
+:mod:`pix2geo._refraction`.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ from ._geodesy import (
     ray_ellipsoid_intersection,
     rotate_to_enu,
 )
+from ._refraction import aim_rays, bent_ray_ellipsoid_intersection
 from ._typing import ArrayLike, BoolArray, FloatArray, StatusArray
 from .backends import Backend, get_backend
 from .camera import CameraModel, in_image
@@ -246,6 +250,12 @@ class Geolocator:
     max_range:
         Optional largest slant range in meters. Rays that do not hit
         within this range miss.
+    refraction:
+        The refraction coefficient ``k`` of the air at sea level, from 0 to 0.5. It
+        is the curvature of a horizontal ray, in units of the curvature of the earth.
+        The bend gets smaller with the height. 0 (the default) gives straight rays.
+        0.13 is a usual value for visible light in the daytime, and 0.17 is the value
+        of the standard atmosphere.
     batch_size:
         The largest number of rays in one kernel call. This limits the
         memory use for very large batches.
@@ -263,18 +273,22 @@ class Geolocator:
         *,
         max_segment_length: float = 500.0,
         max_range: float | None = None,
+        refraction: float = 0.0,
         batch_size: int = 1 << 22,
     ) -> None:
         if not max_segment_length > 0:
             raise ValueError("max_segment_length must be positive")
         if max_range is not None and not max_range > 0:
             raise ValueError("max_range must be positive, or None for no limit")
+        if not 0 <= refraction <= 0.5:
+            raise ValueError("refraction must be from 0 to 0.5")
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
         self.terrain = terrain
         self.backend = get_backend(backend)
         self.max_segment_length = float(max_segment_length)
         self.max_range = None if max_range is None else float(max_range)
+        self.refraction = float(refraction)
         self.batch_size = int(batch_size)
 
     # ---- Public API ---------------------------------------------------------
@@ -338,7 +352,8 @@ class Geolocator:
         ``origins`` and ``directions`` have shape ``(3,)`` or ``(..., 3)``, and
         they broadcast against each other. Thus many rays can share one
         origin (a camera), and many origins can share one direction (parallel
-        rays). ``directions`` does not need unit length.
+        rays). ``directions`` does not need unit length. With refraction, these are
+        the directions at the origins.
         """
         o = np.asarray(origins, dtype=float)
         d = np.asarray(directions, dtype=float)
@@ -374,11 +389,15 @@ class Geolocator:
         sight that goes below the surface in a hole or beyond the DEM edge is
         blocked too.
         """
-        # The line of sight from the camera to each point, in the camera frame.
+        # The line of sight from the camera to each point. With refraction, the camera
+        # sees the point in the direction in which the bent ray starts.
         cam = self.camera_position_ecef(pose)
         vec = geodetic_to_ecef(lat, lon, alt) - cam
-        vec_cam = pose.ecef_to_camera(vec)
-        u, v = camera.ray_to_pixel(vec_cam)
+        sight = vec
+        if self.refraction:
+            start, _ = aim_rays(cam.reshape(1, 3), vec.reshape(-1, 3), self.refraction)
+            sight = start.reshape(vec.shape)
+        u, v = camera.ray_to_pixel(pose.ecef_to_camera(sight))
         visible = in_image(camera, u, v)
 
         # Cast a ray only to the points in view. A ray that stops before the
@@ -388,8 +407,10 @@ class Geolocator:
         if check_occlusion and np.any(visible):
             idx = np.flatnonzero(visible)
             vec_in = vec.reshape(-1, 3)[idx]
-            dist = np.linalg.norm(vec_in, axis=-1)
-            t_stop = self._trace(cam.reshape(1, 3), vec_in / dist[:, None])[0]
+            sight_in = sight.reshape(-1, 3)[idx]
+            sight_in = sight_in / np.linalg.norm(sight_in, axis=-1, keepdims=True)
+            dist = np.einsum("ij,ij->i", vec_in, sight_in)
+            t_stop = self._trace(cam.reshape(1, 3), sight_in)[0]
             blocked = np.zeros(np.shape(visible), dtype=bool)
             flat = blocked.reshape(-1)
             flat[idx] = t_stop < dist - tolerance
@@ -439,9 +460,15 @@ class Geolocator:
         lat, lon = np.asarray(result.lat)[hit], np.asarray(result.lon)[hit]
         normal = self.terrain.normal_at(lat, lon)
 
-        # The unit ray directions in the same local axes as the normals.
-        ray = result.ecef[hit] - np.broadcast_to(o, (*hit.shape, 3))[hit]
-        ray = rotate_to_enu(ray / np.linalg.norm(ray, axis=-1, keepdims=True), lat, lon)
+        # The unit ray directions at the hits, in the same local axes as the normals.
+        # With refraction, a few steps are enough. For k = 0.17, the error is less than
+        # 0.01 degrees.
+        origin = np.broadcast_to(o, (*hit.shape, 3))[hit]
+        ray = result.ecef[hit] - origin
+        ray /= np.linalg.norm(ray, axis=-1, keepdims=True)
+        if self.refraction:
+            _, ray = aim_rays(origin, result.ecef[hit] - origin, self.refraction, 2, passes=1)
+        ray = rotate_to_enu(ray, lat, lon)
 
         # A height error dh moves the surface by dh * up along its normal, so the hit
         # moves along the ray by dh * up / sin(grazing). The sensitivity is the
@@ -490,9 +517,15 @@ class Geolocator:
         if fallback_height is not None and not hit.all():
             miss = np.flatnonzero(~hit)
             o_miss = np.broadcast_to(o, d.shape)[miss]
-            t_near, _ = ray_ellipsoid_intersection(o_miss, d[miss], float(fallback_height))
-            t_hit[miss] = np.where(t_near > 0, t_near, np.nan)
-            points = o_miss + t_hit[miss, None] * d[miss]
+            height = float(fallback_height)
+            if self.refraction:
+                t_hit[miss], points = bent_ray_ellipsoid_intersection(
+                    o_miss, d[miss], height, self.refraction
+                )
+            else:
+                t_near, _ = ray_ellipsoid_intersection(o_miss, d[miss], height)
+                t_hit[miss] = np.where(t_near > 0, t_near, np.nan)
+                points = o_miss + t_hit[miss, None] * d[miss]
             lat[miss], lon[miss], alt[miss] = ecef_to_geodetic(points)
 
         return GeoResult(
@@ -515,6 +548,7 @@ class Geolocator:
                 d[start : start + self.batch_size],
                 max_range=self.max_range,
                 max_segment_length=self.max_segment_length,
+                refraction=self.refraction,
             )
             for start in range(0, max(len(d), 1), self.batch_size)
         ]

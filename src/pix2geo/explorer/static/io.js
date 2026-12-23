@@ -51,6 +51,7 @@ export function cliCommand(S) {
     `--size ${c.width} ${c.height} --K ${round(c.fx, 4)} ${round(c.fy, 4)} ${round(c.cx, 4)} ${round(c.cy, 4)}`,
     c.dist.some((x) => x) ? `--dist ${c.dist.map((x) => round(x, 8)).join(' ')}` : '',
     S.fallback.on ? `--fallback-height ${S.fallback.height}` : '',
+    cli.refraction ? `--refraction ${cli.refraction}` : '',
     ...pixels.map((q) => `--pixel ${round(q.u, 3)} ${round(q.v, 3)}`),
   ].filter(Boolean).join(' ');
 }

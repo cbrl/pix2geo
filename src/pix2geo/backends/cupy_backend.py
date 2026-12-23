@@ -61,6 +61,7 @@ CUPY_MATH = cast(
         sqrt=cp.sqrt,
         sin=cp.sin,
         cos=cp.cos,
+        exp=cp.exp,
         atan2=cp.arctan2,
         degrees=cp.degrees,
         floor=cp.floor,

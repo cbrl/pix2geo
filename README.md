@@ -70,6 +70,28 @@ grown by `h` meters instead. Then `hit` stays False, and `status` keeps the reas
 A ray that goes below the surface in a hole or beyond the DEM edge crossed the true terrain at an
 unknown place. The library counts this as a miss.
 
+### Refraction
+
+Air bends light down toward the earth, so a pixel sees a point that is a little nearer than what a
+straight ray would point to. By default, the rays are straight. Give the refraction coefficient `k`
+to include this effect:
+
+```python
+geo = Geolocator(terrain, refraction=0.13)
+```
+
+`k` is the curvature of a horizontal ray at sea level, in units of the curvature of the earth. 0.13
+is a usual value for visible light in the daytime, and 0.17 is the value of the standard atmosphere.
+The ray drops below the straight line by about `k L² / 2R`. For `k = 0.13`, this is 1 m at 10 km and
+9 m at 30 km.
+
+The true value changes with the weather. Near warm or cold ground, `k` can take on large or even
+negative values. Because of this, the correction is less reliable for long rays that stay close to
+the ground.
+
+All the methods of the `Geolocator` use the same bent rays, so `geo_to_pixel` stays the inverse of
+`pixel_to_geo`. `CameraPose.look_at` points the camera along the straight line.
+
 ## Conventions
 
 These conventions are the usual cause of wrong answers, so read them before you use the library.
@@ -225,6 +247,9 @@ that dataset, so the loader does not close it.
 5. The kernel maps the hit back onto the exact ECEF ray, and it converts the hit point to latitude,
   longitude and height.
 
+With refraction, the kernel adds an offset to each point of the ray. The bend gets smaller with the
+height by an exponential law.
+
 Steps 2 to 5 run in the kernel, one thread per ray.
 
 ## Backends
@@ -275,6 +300,12 @@ Many Python threads can share one `Geolocator` and one `Terrain`.
 - The projected-CRS lookup table agrees with pyproj to better than 0.001 pixel (tested).
 - The grown-ellipsoid clipping errs by less than 3 cm for heights below 20 km. The clip band has a
   1 m margin.
+- With refraction (`k = 0.17`), the hits are within 2 cm of an accurate solution of the ray equation,
+  for ranges up to 150 km and for a camera at 500 km that looks 60° down (tested). For a flat ray from
+  space with a range of 2300 km, the error is 0.6 m. The model of the air is less accurate than this. For
+  `k = 0.17`, the drop is within about 10 % of the drop in the standard atmosphere for cameras below
+  20 km. From space, it is about 25 % too large, which is 0.4 m for a camera at 500 km that looks 60°
+  down.
 - The CuPy backend walks the quadtree in float32, so its hits differ slightly from the CPU
   backends. In the benchmark views, the median difference is 0.03 to 0.08 mm, and 99.9 % of rays
   differ by less than 1.5 mm, with no ray changing between hit and miss. DEM accuracy remains the

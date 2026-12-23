@@ -10,6 +10,9 @@ The scene frame is the local ENU frame of :mod:`._geometry`, with its origin
 on the ellipsoid below the first camera position. The origin does not move
 with the camera, so the scene does not jump when the pose changes.
 
+With refraction, the casts and the profile use bent rays. The page still draws
+straight lines, from the camera to the hits.
+
 Large arrays travel as base64 text of little-endian float32 or uint8 data.
 Small arrays travel as JSON lists, with null for NaN.
 """
@@ -29,6 +32,7 @@ import numpy as np
 from pyproj import Geod, Transformer
 
 from .._geodesy import ecef_to_geodetic, geodetic_to_ecef, ray_ellipsoid_intersection
+from .._refraction import bend_rays
 from .._typing import ArrayLike, FloatArray, IntArray
 from ..backends import AutoBackend, available_backends
 from ..camera import CameraIntrinsics
@@ -121,6 +125,7 @@ class Session:
             geolocator.backend,
             max_segment_length=geolocator.max_segment_length,
             max_range=geolocator.max_range,
+            refraction=geolocator.refraction,
             batch_size=geolocator.batch_size,
         )
         self.camera = camera
@@ -168,7 +173,11 @@ class Session:
             "terrain_size": self.terrain_size,
             "settings": self._settings_json(),
             "backends": ["auto", *available_backends()],
-            "cli": {"dem": self.sources, "geoid": self.geoid_arg},
+            "cli": {
+                "dem": self.sources,
+                "geoid": self.geoid_arg,
+                "refraction": self.geolocator.refraction,
+            },
         }
 
     def terrain_mesh(self, req: JSON) -> JSON:
@@ -296,6 +305,8 @@ class Session:
             miss_length = max(1000.0, 2.0 * (cam["agl"] or 0.0))
         length = np.where(landed, res.range, miss_length)
         ends = np.asarray(cam["position"]) + dirs * length[:, None]
+        if geo.refraction:
+            ends[landed] = self.to_enu(res.ecef[landed])
         status = _status(res)
 
         out: JSON = {
@@ -356,12 +367,20 @@ class Session:
         camera, pose, _ = self._view(req)
         origin = self.to_ecef(np.asarray(req["origin"], dtype=float))
         direction = np.asarray(req["direction"], dtype=float) @ self._enu.T
-        hit = self.geolocator.rays_to_geo(origin, direction)
+        geo = self.geolocator
+
+        # This ray is a line in the drawn scene, so the air does not bend it.
+        straight = Geolocator(
+            self.terrain,
+            geo.backend,
+            max_segment_length=geo.max_segment_length,
+            max_range=geo.max_range,
+        )
+        hit = straight.rays_to_geo(origin, direction)
         if not bool(hit.hit):
             return {"hit": False}
 
         lat, lon, alt = float(hit.lat), float(hit.lon), float(hit.alt)
-        geo = self.geolocator
         u, v, in_view = geo.geo_to_pixel(camera, pose, lat, lon, alt)
         _, _, visible = geo.geo_to_pixel(camera, pose, lat, lon, alt, check_occlusion=True)
 
@@ -414,7 +433,11 @@ class Session:
         t = np.linspace(0.0, length, n)
 
         # The heights of the ray and of the terrain below each sample.
-        lat, lon, h_ray = ecef_to_geodetic(origin + t[:, None] * direction)
+        points = origin + t[:, None] * direction
+        if geo.refraction:
+            along = np.tile(direction, (n, 1))
+            points += bend_rays(origin.reshape(1, 3), along, t, geo.refraction)[0]
+        lat, lon, h_ray = ecef_to_geodetic(points)
         h_ground = self.terrain.height_at(lat, lon)
         label = "Ellipsoidal height"
         if self.terrain.geoid is not None:
@@ -560,6 +583,7 @@ class Session:
                 backend,
                 max_segment_length=segment,
                 max_range=None if max_range in (None, "", 0) else float(max_range),
+                refraction=geo.refraction,
                 batch_size=geo.batch_size,
             )
             return self._settings_json()
@@ -580,6 +604,7 @@ class Session:
                 name,
                 max_segment_length=geo.max_segment_length,
                 max_range=geo.max_range,
+                refraction=geo.refraction,
             )
             step = 1
             if name == "python":

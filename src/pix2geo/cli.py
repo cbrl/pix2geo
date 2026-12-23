@@ -40,6 +40,13 @@ def _geoid_arg(s: str) -> float | str:
         return s
 
 
+def _refraction_arg(s: str) -> float:
+    k = float(s)
+    if not 0.0 <= k <= 0.5:
+        raise argparse.ArgumentTypeError("must be from 0 to 0.5")
+    return k
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="pix2geo",
@@ -114,6 +121,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="ellipsoidal height of the surface for rays that miss the DEM",
     )
+    ig.add_argument(
+        "--refraction",
+        type=_refraction_arg,
+        default=0.0,
+        metavar="K",
+        help="refraction coefficient of the air, such as 0.13 (default: 0, straight rays)",
+    )
     ig.add_argument("--json", action="store_true", help="print JSON")
 
     return p
@@ -129,7 +143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     pixels = np.asarray(args.pixel, dtype=float)
 
-    geo = Geolocator(terrain, backend=args.backend)
+    geo = Geolocator(terrain, backend=args.backend, refraction=args.refraction)
     result = geo.pixel_to_geo(camera, pose, pixels, fallback_height=args.fallback_height)
 
     rows = _rows(pixels, result)

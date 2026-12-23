@@ -22,9 +22,9 @@ each segment, the kernel:
    ``(x, y)``. The third grid coordinate ``z`` is the ellipsoidal height.
    Between the ends, ``x`` and ``y`` are linear. ``z`` is a parabola, because
    the earth curves away from the straight ray.
-2. Walks the max quadtree (:class:`~pix2geo.quadtree.HeightPyramid`) for the
-   grid-space segment, depth-first and near-to-far. The walk starts at the
-   smallest nodes that hold the segment in a block of at most 2 x 2 nodes:
+2. Walks the max quadtree for the grid-space segment, depth-first and
+   near-to-far. The walk starts at the smallest nodes that hold the segment in
+   a block of at most 2 x 2 nodes:
 
    a. Clip the segment against the node footprint (slab test).
    b. Skip the node when the clipped segment stays above the node maximum.
@@ -46,6 +46,17 @@ raster. Such a ray has no known surface crossing, so it stops without a hit. Its
 Step 2 uses grid coordinates relative to a grid point near the segment start,
 which keeps the coordinates small. This enables GPU backends to use 32-bit
 numeric types for significant speed gains compared to 64-bit types.
+
+Refraction
+----------
+When a refraction coefficient is specified, the ray bends down. The ray parameter
+is still the distance along the straight ray, and the kernel adds an offset to
+each point:
+
+* The clip uses the straight ray with limits that hold each possible bent ray.
+* :func:`bend_to` gives the bend from the camera to the start of the clipped part.
+* The loop over the segments then adds each segment's bend. In a segment, the
+  bent ray is a parabola. It makes the parabola of the earth curvature flatter.
 
 Grid mapping
 ------------
@@ -80,6 +91,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar
 import numpy as np
 
 from .._geodesy import WGS84_A, WGS84_B, WGS84_E2, WGS84_EP2
+from .._refraction import AIR_SCALE, AIR_STEPS, AIR_TOP, EARTH_RADIUS
 from .._typing import (
     FloatArray,
     GridLut,
@@ -116,6 +128,8 @@ class KernelMath(Protocol):
     def sin(self, x: float, /) -> float: ...
 
     def cos(self, x: float, /) -> float: ...
+
+    def exp(self, x: float, /) -> float: ...
 
     def atan2(self, y: float, x: float, /) -> float: ...
 
@@ -161,7 +175,9 @@ class Kernels(NamedTuple):
     cut_at_table: Callable[..., tuple[float, ...]]
     ellipsoid_hits: Callable[..., tuple[float, float]]
     clip_ray: Callable[..., tuple[float, float, float]]
-    trace_one: Callable[..., tuple[float, int]]
+    turn_rate: Callable[..., tuple[float, float, float, float]]
+    bend_to: Callable[..., tuple[float, ...]]
+    trace_one: Callable[..., tuple[float, int, float, float, float]]
     trace_ray: Callable[..., None]
     trace_rays: TraceRaysKernel
 
@@ -187,7 +203,11 @@ L_T_MAX = 2
 L_SEGMENT = 3
 L_CENTER = 4
 L_RADIUS = 7
-N_LIMITS = 8
+L_BEND = 8
+N_LIMITS = 9
+
+#: Variables that start with this value are float64 on the GPU. A literal is not.
+ZERO: float = np.float64(0.0)
 
 # Layout of the rows of the output array.
 O_T = 0
@@ -249,6 +269,7 @@ def make_ray_limits(
     terrain: Terrain,
     max_range: float | None,
     max_segment_length: float,
+    refraction: float = 0.0,
 ) -> RayLimits:
     """Pack the ray clip settings into the ``limits`` vector.
 
@@ -261,6 +282,8 @@ def make_ray_limits(
       the terrain (:meth:`~pix2geo.terrain.Terrain.bounding_sphere`), with
       :data:`BAND_MARGIN`. No point outside it is over the raster and in the
       height band.
+    * ``limits[L_BEND]``: the curvature (1/m) of a horizontal ray at sea level, from
+      the coefficient ``refraction``. 0 for straight rays.
     """
     center, radius = terrain.bounding_sphere()
     limits = np.empty(N_LIMITS)
@@ -270,6 +293,7 @@ def make_ray_limits(
     limits[L_SEGMENT] = max_segment_length
     limits[L_CENTER : L_CENTER + 3] = center
     limits[L_RADIUS] = radius + BAND_MARGIN
+    limits[L_BEND] = refraction / EARTH_RADIUS
 
     return limits
 
@@ -750,15 +774,18 @@ def ellipsoid_hits(
     dz: float,
     a: float,
     b: float,
+    k: float,
 ) -> tuple[float, float]:
     # The ray parameters (t_near, t_far) where the line (ox, oy, oz) + t (dx, dy, dz)
     # meets the ellipsoid with the semi-axes (a, a, b). NaN when it misses.
+    # For k > 0, the ray bends down by k t^2 / 2a from the line.
 
     # Scale each axis so that the ellipsoid becomes the unit sphere. Then
-    # |o + t d|^2 = 1 gives the quadratic qa t^2 + qb t + qc = 0.
+    # |o + t d|^2 = 1 gives the quadratic qa t^2 + qb t + qc = 0. The bend
+    # makes the left side smaller by k t^2 / a^2.
     ia = 1.0 / (a * a)
     ib = 1.0 / (b * b)
-    qa = (dx * dx + dy * dy) * ia + dz * dz * ib
+    qa = ((dx * dx + dy * dy) * ia + dz * dz * ib) * (1.0 - k)
     qb = 2.0 * ((ox * dx + oy * dy) * ia + oz * dz * ib)
     qc = (ox * ox + oy * oy) * ia + oz * oz * ib - 1.0
     disc = qb * qb - 4.0 * qa * qc
@@ -786,6 +813,8 @@ def clip_ray(
     dz: float,
     params: GridParams,
     limits: RayLimits,
+    bend: float,
+    t_air: float,
 ) -> tuple[float, float, float]:
     # The ray parameter interval [t0, t1] where the ray can be over the raster
     # and in its height band, inside the largest range. This removes the empty
@@ -793,14 +822,24 @@ def clip_ray(
     # The interval is empty (not t1 > t0) when there is no such part.
     # The third value is the end of the interval before the clip to the sphere.
     # It is larger than t1 only when the ray ends outside the raster.
+    # The air bends the ray by at most the curvature bend, from t_air on. The
+    # interval holds the ray for each bend from zero to this limit.
 
     # The band is the shell between two grown ellipsoids.
     a = params[P_A]
     b = params[P_B]
     h_min = limits[L_H_MIN]
     h_max = limits[L_H_MAX]
-    top_in, top_out = ellipsoid_hits(ox, oy, oz, dx, dy, dz, a + h_max, b + h_max)
-    bottom_in, bottom_out = ellipsoid_hits(ox, oy, oz, dx, dy, dz, a + h_min, b + h_min)
+    bottom_in, bottom_out = ellipsoid_hits(ox, oy, oz, dx, dy, dz, a + h_min, b + h_min, ZERO)
+
+    # The largest bend gives the first point and the last point in the top
+    # ellipsoid. The factor covers the flattening of the earth.
+    top_in, top_out = ellipsoid_hits(
+        ox + t_air * dx, oy + t_air * dy, oz + t_air * dz, dx, dy, dz,
+        a + h_max, b + h_max, 1.01 * bend * EARTH_RADIUS,
+    )  # fmt: skip
+    top_in = top_in + t_air
+    top_out = top_out + t_air
 
     # Start where the ray enters the top ellipsoid, or at the camera when the
     # camera is already inside it.
@@ -828,8 +867,10 @@ def clip_ray(
         # correct state. Thus use a sphere that holds the camera too.
         r = r + math.sqrt(ox * ox + oy * oy + oz * oz)
 
-    # Clip the rest to the sphere.
-    near, far = ellipsoid_hits(ox, oy, oz, dx, dy, dz, r, r)
+    # Clip the rest to the sphere. The sphere grows by the largest offset of the
+    # bent ray from the straight one.
+    r = r + 0.5 * bend * (t1 - t_air) * (t1 - t_air)
+    near, far = ellipsoid_hits(ox, oy, oz, dx, dy, dz, r, r, ZERO)
     if not far > t0 or near >= t1:
         return t0, t0, t1
     t_band = t1
@@ -839,6 +880,96 @@ def clip_ray(
         t1 = far
 
     return t0, t1, t_band
+
+
+def turn_rate(
+    x: float,
+    y: float,
+    z: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    bend: float,
+    params: GridParams,
+) -> tuple[float, float, float, float]:
+    # The change of the ray direction for each meter at the point (x, y, z). The ray
+    # starts in the direction (dx, dy, dz). The last value is the part of this change
+    # that points down. See pix2geo._refraction.
+    q = x * x + y * y
+    r2 = q + z * z
+
+    # The height above the ellipsoid along the line to the earth center. The error is
+    # less than 1 m, which has no effect on the density of the air.
+    h = math.sqrt(r2) - params[P_B] / math.sqrt(1.0 - params[P_E2] * q / r2)
+    rate = bend * math.exp(-h / AIR_SCALE) if h > 0.0 else bend
+
+    # The up vector is the ellipsoid normal. Remove its part along the ray.
+    zn = z * (1.0 + params[P_EP2])
+    inv = 1.0 / math.sqrt(q + zn * zn)
+    ux = x * inv
+    uy = y * inv
+    uz = zn * inv
+    along = ux * dx + uy * dy + uz * dz
+
+    wx = rate * (along * dx - ux)
+    wy = rate * (along * dy - uy)
+    wz = rate * (along * dz - uz)
+
+    return wx, wy, wz, rate * (1.0 - along * along)
+
+
+def bend_to(
+    ox: float,
+    oy: float,
+    oz: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    ta: float,
+    tb: float,
+    bend: float,
+    params: GridParams,
+) -> tuple[float, float, float, float, float, float]:
+    # How far the air bends the ray (ox, oy, oz) + t (dx, dy, dz) from ta to tb. Returns
+    # the offset from the straight ray at tb, and the change of the direction.
+    # This is the Runge-Kutta-Nystrom method of order 4, as in pix2geo._refraction.
+    ex = ZERO
+    ey = ZERO
+    ez = ZERO
+    gx = ZERO
+    gy = ZERO
+    gz = ZERO
+    s = (tb - ta) / AIR_STEPS
+    ax, ay, az, _ = turn_rate(ox + ta * dx, oy + ta * dy, oz + ta * dz, dx, dy, dz, bend, params)
+
+    for n in range(AIR_STEPS):
+        # The rate in the middle of the step, and at its end.
+        t = ta + (n + 0.5) * s
+        bx, by, bz, _ = turn_rate(
+            ox + t * dx + ex + 0.5 * s * (gx + 0.25 * s * ax),
+            oy + t * dy + ey + 0.5 * s * (gy + 0.25 * s * ay),
+            oz + t * dz + ez + 0.5 * s * (gz + 0.25 * s * az),
+            dx, dy, dz, bend, params,
+        )  # fmt: skip
+        t = ta + (n + 1) * s
+        cx, cy, cz, _ = turn_rate(
+            ox + t * dx + ex + s * (gx + 0.5 * s * bx),
+            oy + t * dy + ey + s * (gy + 0.5 * s * by),
+            oz + t * dz + ez + s * (gz + 0.5 * s * bz),
+            dx, dy, dz, bend, params,
+        )  # fmt: skip
+
+        ex = ex + s * (gx + s / 6.0 * (ax + 2.0 * bx))
+        ey = ey + s * (gy + s / 6.0 * (ay + 2.0 * by))
+        ez = ez + s * (gz + s / 6.0 * (az + 2.0 * bz))
+        gx = gx + s / 6.0 * (ax + 4.0 * bx + cx)
+        gy = gy + s / 6.0 * (ay + 4.0 * by + cy)
+        gz = gz + s / 6.0 * (az + 4.0 * bz + cz)
+        ax = cx
+        ay = cy
+        az = cz
+
+    return ex, ey, ez, gx, gy, gz
 
 
 def trace_one(
@@ -857,27 +988,50 @@ def trace_one(
     dy: float,
     dz: float,
     stack: NodeStack,
-) -> tuple[float, int]:
-    # Trace the ECEF ray (ox, oy, oz) + t (dx, dy, dz), t >= 0. Returns its
-    # state, and the ray parameter of the first hit. A ray that stops below
-    # the surface gives the parameter where it is first known to be below. A
-    # ray that stays above the surface gives NaN.
+) -> tuple[float, int, float, float, float]:
+    # Trace the ECEF ray (ox, oy, oz) + t (dx, dy, dz), t >= 0. Returns the ray
+    # parameter of the first hit, the state of the ray, and the offset (x, y, z) of
+    # the bent ray from the straight one there. A ray that stops below the
+    # surface gives the parameter where it is first known to be below. A ray that
+    # stays above the surface gives NaN.
+
+    # The offset (ex, ey, ez) of the bent ray from the straight one, and its slope
+    # (gx, gy, gz) for each meter. They stay zero for a straight ray.
+    ex = ZERO
+    ey = ZERO
+    ez = ZERO
+    gx = ZERO
+    gy = ZERO
+    gz = ZERO
 
     # A NaN or an infinity in the ray makes the sum not finite.
     if not math.isfinite(ox + oy + oz + dx + dy + dz):
-        return math.nan, S_INVALID
+        return math.nan, S_INVALID, ex, ey, ez
+
+    # The air bends the ray from t_air on. For a camera in space, this is where the
+    # ray enters the air. A ray that does not enter it is straight.
+    bend = limits[L_BEND]
+    t_air = ZERO
+    if bend > 0.0:
+        near, far = ellipsoid_hits(
+            ox, oy, oz, dx, dy, dz, params[P_A] + AIR_TOP, params[P_B] + AIR_TOP, ZERO
+        )
+        if near > 0.0:
+            t_air = near
+        elif not far > 0.0:
+            bend = ZERO
 
     # Clip the ray to the space of the terrain. Cut the rest into the fewest
     # equal segments that are each at most limits[L_SEGMENT] long.
-    t_start, t_end, t_band = clip_ray(ox, oy, oz, dx, dy, dz, params, limits)
+    t_start, t_end, t_band = clip_ray(ox, oy, oz, dx, dy, dz, params, limits, bend, t_air)
     if not t_end > t_start:
         # The ray gets to the height band, but not to the raster.
         if t_end < t_band:
-            return math.nan, S_OUTSIDE
+            return math.nan, S_OUTSIDE, ex, ey, ez
         # The ray does not get to the band: it is too short, or it stays above.
         if t_end == limits[L_T_MAX]:
-            return math.nan, S_MAX_RANGE
-        return math.nan, S_SKY
+            return math.nan, S_MAX_RANGE, ex, ey, ez
+        return math.nan, S_SKY, ex, ey, ez
     nseg = int((t_end - t_start) / limits[L_SEGMENT]) + 1
 
     # The raster size in cells, and the mean radius of the ellipsoid.
@@ -889,13 +1043,39 @@ def trace_one(
     # end is the start of the next segment, so each point converts only once.
     step = (t_end - t_start) / nseg
     ta = t_start
-    au, av, az = ecef_to_table(ox + ta * dx, oy + ta * dy, oz + ta * dz, params)
+    if bend > 0.0 and ta > t_air:
+        ex, ey, ez, gx, gy, gz = bend_to(ox, oy, oz, dx, dy, dz, t_air, ta, bend, params)
+    x = ox + ta * dx + ex
+    y = oy + ta * dy + ey
+    z = oz + ta * dz + ez
+    au, av, az = ecef_to_table(x, y, z, params)
     ax, ay = table_to_grid(au, av, params, lut_x, lut_y)
 
+    # The turn rate in the segment, and its part that points down.
+    wx = ZERO
+    wy = ZERO
+    wz = ZERO
+    sink = ZERO
+
     for k in range(nseg):
+        # The turn rate at the segment start gives the slope in the segment, which
+        # is the slope of the bent ray at the segment middle (leapfrog integration).
+        if bend > 0.0:
+            wx, wy, wz, sink = turn_rate(x, y, z, dx, dy, dz, bend, params)
+            s = 0.5 * step if k == 0 else step
+            gx = gx + s * wx
+            gy = gy + s * wy
+            gz = gz + s * wz
+        ex = ex + step * gx
+        ey = ey + step * gy
+        ez = ez + step * gz
+
         # The last segment ends exactly at t_end, with no round-off.
         tb = t_end if k == nseg - 1 else t_start + (k + 1) * step
-        bu, bv, bz = ecef_to_table(ox + tb * dx, oy + tb * dy, oz + tb * dz, params)
+        x = ox + tb * dx + ex
+        y = oy + tb * dy + ey
+        z = oz + tb * dz + ez
+        bu, bv, bz = ecef_to_table(x, y, z, params)
         bx, by = table_to_grid(bu, bv, params, lut_x, lut_y)
 
         # The walk goes from the point p to the point q. This is either the full
@@ -904,9 +1084,12 @@ def trace_one(
         tp, px, py, pz = ta, ax, ay, az
         tq, qx, qy, qz = tb, bx, by, bz
         if not (math.isfinite(ax + ay) and math.isfinite(bx + by)):
+            # Give the line through both ends of the segment.
             tp, px, py, pz, tq, qx, qy, qz = cut_at_table(
-                ox, oy, oz, dx, dy, dz, ta, tb, au, av, bu, bv, params, lut_x, lut_y
-            )
+                ox + ex - tb * gx, oy + ey - tb * gy, oz + ez - tb * gz,
+                dx + gx, dy + gy, dz + gz,
+                ta, tb, au, av, bu, bv, params, lut_x, lut_y,
+            )  # fmt: skip
 
         # Skip a segment outside the lookup tables, and a segment with both ends
         # on the same outer side of the raster. Thus the walk only gets
@@ -924,10 +1107,12 @@ def trace_one(
 
             # The height of a straight line above a sphere of radius R is
             # almost a parabola. Its second derivative is the square of the
-            # horizontal speed, divided by the distance from the center.
+            # horizontal speed, divided by the distance from the center. The
+            # air makes it smaller.
             length = tq - tp
             rise = qz - pz
             curve = 0.5 * (length * length - rise * rise) / (radius + pz)
+            curve = curve - 0.5 * length * length * sink
             t, state = trace_segment(
                 hgt, pyr, offs, shp, row0, col0,
                 real(px - col0), real(py - row0), real(pz),
@@ -942,7 +1127,13 @@ def trace_one(
             if state != S_CONTINUE:
                 if state == S_UNDERGROUND and k > 0:
                     state = S_HOLE
-                return tp + t * (tq - tp), state
+                t_stop = tp + t * (tq - tp)
+                s = t_stop - tb
+                c = 0.5 * s * (t_stop - ta)
+                return (
+                    t_stop, state,
+                    ex + s * gx + c * wx, ey + s * gy + c * wy, ez + s * gz + c * wz,
+                )  # fmt: skip
 
         ta = tb
         au = bu
@@ -955,15 +1146,15 @@ def trace_one(
     # coordinates compare False. A ray that leaves the sphere is not over the
     # raster at its end.
     if t_end < t_band or not (ax >= 0.0 and ax <= cols and ay >= 0.0 and ay <= rows):
-        return math.nan, S_OUTSIDE
+        return math.nan, S_OUTSIDE, ex, ey, ez
     if t_end == limits[L_T_MAX]:
-        return math.nan, S_MAX_RANGE
+        return math.nan, S_MAX_RANGE, ex, ey, ez
     if az > 0.5 * (limits[L_H_MIN] + limits[L_H_MAX]):
-        return math.nan, S_SKY
+        return math.nan, S_SKY, ex, ey, ez
 
     # The ray left the band at the bottom, below the lowest terrain. A cell
     # with data would stop it, so it went down through a hole.
-    return math.nan, S_HOLE
+    return math.nan, S_HOLE, ex, ey, ez
 
 
 def trace_ray(
@@ -993,7 +1184,7 @@ def trace_ray(
     dx = dirs[r, 0]
     dy = dirs[r, 1]
     dz = dirs[r, 2]
-    t, state = trace_one(
+    t, state, ex, ey, ez = trace_one(
         hgt, pyr, offs, shp, params, lut_x, lut_y, limits, ox, oy, oz, dx, dy, dz, stack
     )
 
@@ -1003,7 +1194,7 @@ def trace_ray(
     h = math.nan
     if state == S_HIT:
         lat, lon, h = ecef_to_geodetic(
-            ox + t * dx, oy + t * dy, oz + t * dz,
+            ox + t * dx + ex, oy + t * dy + ey, oz + t * dz + ez,
             params[P_A], params[P_B], params[P_E2], params[P_EP2],
         )  # fmt: skip
         lat = math.degrees(lat)
