@@ -1,4 +1,4 @@
-"""The max quadtree that lets the ray caster skip empty space above the terrain."""
+"""Group terrain cells by maximum elevation so rays can skip entire blocks."""
 
 from __future__ import annotations
 
@@ -11,19 +11,18 @@ __all__ = ["HeightPyramid"]
 
 
 class HeightPyramid:
-    """A max quadtree (maximum mipmap) over the terrain cells.
+    """Store the maximum elevation of each block in a quadtree.
 
-    Each level the lowest (level 0) holds the maximum of a 2x2 block of the
-    level below. The top level is one node that covers the whole raster. A cell
-    with a NaN post is a hole and has a value of ``-inf``, so the ray caster
-    never descends into them.
+    Level 0 consists of individual cells. A cell with a missing corner
+    has maximum ``-inf``, so the search skips it. Each higher level takes
+    the maximum of 2x2 nodes below it until one node covers the raster.
 
-    Level 0 is not stored, as it would be as large as the DEM. The ray caster
-    reads the four posts instead. The other levels are stored in one flat array
-    for the compute kernels. Node ``(i, j)`` of level ``k >= 1`` is located at
-    ``data[offsets[k] + i * shapes[k, 1] + j]``. :attr:`shapes` and
-    :attr:`offsets` have a row for level 0 too, but its offset has no use.
-    :attr:`levels` holds 2-D views into that array: ``levels[0]`` is level 1.
+    To avoid storing an array nearly as large as the DEM, level 0 is not
+    computed. The kernel instead reads the four posts of each level 0 cell
+    directly. Higher levels share one flat buffer. For level ``k >= 1``, node
+    ``(i, j)`` occupies ``data[offsets[k] + i * shapes[k, 1] + j]``. Both
+    metadata arrays include level 0, whose offset is unused. The 2-D views
+    start with ``levels[0]`` at level 1.
     """
 
     def __init__(self, heights: ArrayLike) -> None:

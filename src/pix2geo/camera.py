@@ -1,17 +1,8 @@
-"""Camera models: pixel <-> ray conversion in the camera optical frame.
+"""Convert between image pixels and rays in the camera's optical frame.
 
-:class:`CameraModel` is the protocol that the geolocator needs, and
-:class:`CameraIntrinsics` is the pinhole model with OpenCV lens distortion.
-
-The camera optical frame follows the OpenCV convention:
-
-* +X points to the right of the image
-* +Y points down the image
-* +Z points forward along the optical axis
-
-Pixel coordinates have their origin at the top-left of the image. Integer
-coordinates are the centers of pixels, as in OpenCV. The top-left pixel center
-is ``(0, 0)`` and the top-left image corner is ``(-0.5, -0.5)``.
+Both use OpenCV conventions. The camera axes point right (+X), down (+Y),
+and forward (+Z). Integer pixel coordinates mark pixel centers. The top-left
+pixel has its center at ``(0, 0)`` and its outer corner at ``(-0.5, -0.5)``.
 """
 
 from __future__ import annotations
@@ -31,16 +22,14 @@ __all__ = ["CameraIntrinsics", "CameraModel"]
 
 @runtime_checkable
 class CameraModel(Protocol):
-    """The protocol for a camera given to the geolocator.
+    """Implement this protocol to use a custom lens with the geolocator.
 
-    :class:`CameraIntrinsics` is this library's pinhole camera model. A custom
-    class can implement another lens, such as a fisheye. Rays are in the camera
-    optical frame, and pixels follow the pixel-center convention (see the module
-    doc).
+    Use :class:`CameraIntrinsics` for a pinhole camera with OpenCV distortion.
+    Other models, such as fisheye lenses, supply the same two conversions.
 
-    :meth:`~pix2geo.Geolocator.image_to_geo` caches a camera's rays if the camera
-    class hashes by value (e.g. a frozen dataclass), for the next frame. Other
-    types have their rays computed again on each call.
+    :meth:`~pix2geo.Geolocator.image_to_geo` reuses rays across frames if
+    the camera object can be hashed by value. A frozen dataclass with hashable
+    fields is one way to support this cache.
     """
 
     @property
@@ -54,17 +43,18 @@ class CameraModel(Protocol):
         ...
 
     def pixel_to_ray(self, u: FloatArray, v: FloatArray) -> FloatArray:
-        """Unit ray directions of the pixels, shape ``(..., 3)``.
+        """Return one unit vector per pixel in the camera frame.
 
-        ``u`` and ``v`` have the same shape ``(...)``. A pixel without a ray gives NaN.
+        Inputs ``u`` and ``v`` have matching shapes. Append an axis of length
+        three to that shape and use NaN where the lens has no ray.
         """
         ...
 
     def ray_to_pixel(self, rays: FloatArray) -> tuple[FloatArray, FloatArray]:
-        """The pixel coordinates ``(u, v)`` of directions of any length, shape ``(..., 3)``.
+        """Project camera directions of shape ``(..., 3)`` to pixel arrays ``(u, v)``.
 
-        A direction that the lens cannot see gives NaN. For a pinhole camera, this
-        is each direction behind the camera.
+        Directions need no normalization. Returns NaN where the lens cannot
+        project a direction, for example behind a pinhole camera.
         """
         ...
 
@@ -143,12 +133,13 @@ class CameraIntrinsics:
         degrees: bool = True,
         dist: Sequence[float] | None = None,
     ) -> CameraIntrinsics:
-        """Make intrinsics from the image resolution and the field of view.
+        """Build a camera from image dimensions and edge-to-edge angles.
 
-        Give one of ``hfov``, ``vfov`` or ``dfov`` (diagonal) for square
-        pixels. Give ``hfov`` and ``vfov`` together for non-square pixels.
-        The field of view spans the full image, edge to edge. The principal
-        point is the image center.
+        Angles default to degrees. Pass ``degrees=False`` for radians.
+
+        For square pixels, choose the horizontal (``hfov``),
+        vertical (``vfov``), or diagonal (``dfov``). For non-square pixels,
+        supply both ``hfov`` and ``vfov``. The principal point is the image center.
         """
 
         def focal(size: float, fov: float) -> float:
@@ -245,12 +236,10 @@ class CameraIntrinsics:
 
     @cached_property
     def _fold_r2(self) -> float:
-        """The squared undistorted radius where the radial distortion folds back.
+        """Squared undistorted radius at the first radial fold, or infinity.
 
-        The model's polynomials  fit the lens only inside its field of view.
-        Farther out, the distorted radius can stop to grow and fall again. The
-        model then puts points far outside the view back into the image. Infinity
-        when the distorted radius always grows.
+        Beyond the calibrated field of view, the distorted radius can start
+        decreasing. That would project distant points back into the image.
         """
         k1, k2, _, _, k3, k4, k5, k6 = self.dist + (0.0,) * (8 - len(self.dist))
 
@@ -279,12 +268,12 @@ class CameraIntrinsics:
 
             (g + 6 c r) (R + 2 c r) - 4 r^2 (|P|^2 - c^2)
 
-        It is positive at the center. On the way out, it falls to zero where ``c``
-        is equal to the larger root of this quadratic, ``c0(r)``. Thus a point is
-        behind a fold when ``c`` is less than ``c0`` at any smaller radius.
+        The determinant starts positive at the center and reaches zero
+        when ``c`` equals the larger root ``c0(r)``. A point lies beyond a
+        fold if ``c < c0`` at any smaller radius.
 
-        Returns radii and the largest ``c0`` up to each radius. None for a lens
-        where the sign of the determinant alone finds each point behind a fold.
+        Return radii and the running maximum of ``c0``, or None when the
+        determinant's sign alone identifies points beyond the fold.
         """
         k1, k2, p1, p2, k3, k4, k5, k6 = self.dist + (0.0,) * (8 - len(self.dist))
         p = math.hypot(p1, p2)
@@ -375,12 +364,12 @@ class CameraIntrinsics:
 
     @cached_property
     def _start_radii(self) -> tuple[FloatArray, FloatArray]:
-        """A table of distorted radii and the undistorted radii where their inverse starts.
+        """Tabulate starting radii for Newton's method.
 
-        The distorted radius always grows up to the fold, so the table can invert
-        it. The tangential terms move a point by at most ``3 |p| r^2``. The table
-        adds this to the distorted radius, so the start is not farther from the
-        center than the solution, and Newton steps do not begin near the fold.
+        The distorted radius increases up to the first fold. Add the largest
+        possible tangential displacement, ``3 |p| r^2``, before inverting the
+        table. This keeps the initial estimate on the center side of the
+        solution, away from the fold.
         """
         k1, k2, p1, p2, k3, k4, k5, k6 = self.dist + (0.0,) * (8 - len(self.dist))
 
@@ -395,11 +384,7 @@ class CameraIntrinsics:
         return np.maximum.accumulate(rd), r
 
     def _undistort(self, xd: FloatArray, yd: FloatArray) -> tuple[FloatArray, FloatArray]:
-        """Invert the distortion model.
-
-        Points where the model has no inverse (outside the valid area of the
-        lens model) give NaN.
-        """
+        """Invert lens distortion and return NaN where the model has no valid inverse."""
         # The number of points that the inverse of the distortion model solves at a time.
         _block = 16384
 
@@ -493,11 +478,10 @@ class CameraIntrinsics:
         return rays
 
     def ray_to_pixel(self, rays: ArrayLike) -> tuple[FloatArray, FloatArray]:
-        """Camera-frame directions (or points) to pixel coordinates.
+        """Project camera-frame directions or points to pixel coordinates.
 
-        Directions with ``z <= 0`` point behind the camera and give NaN. So do
-        directions outside the valid area of the lens model, which the distortion
-        polynomials would put at a wrong place in the image.
+        Return NaN for ``z <= 0`` and for directions beyond the first distortion
+        fold, where the polynomial could map a point back into the image.
         """
         rays = np.asarray(rays, dtype=float)
         # Project onto the z = 1 plane: the normalized image coordinates.

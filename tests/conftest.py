@@ -36,7 +36,7 @@ def geodetic_reference(points):
 
 
 def enu_axes_reference(lat, lon):
-    """The east, north and up unit vectors at a point, in ECEF, as rows, by PROJ."""
+    """Return the local east, north, and up axes as ECEF row vectors using PROJ."""
     topo = Transformer.from_pipeline(
         f"+proj=topocentric +ellps=WGS84 +lat_0={lat:.17g} +lon_0={lon:.17g} +h_0=0"
     )

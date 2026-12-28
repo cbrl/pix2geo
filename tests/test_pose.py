@@ -82,7 +82,7 @@ def test_look_at_projects_target_to_principal_point():
     [(LAT, LON), (90.0, 0.0), (-90.0, 45.0), (0.0, 180.0), (-33.3, -70.6), (89.99, -179.9)],
 )
 def test_ned_to_ecef_matrix_matches_proj(lat, lon):
-    # The columns are north, east and down, also at the poles and the antimeridian.
+    # The NED basis must hold even at the poles and the antimeridian.
     e, n, u = enu_axes_reference(lat, lon)
     np.testing.assert_allclose(ned_to_ecef_matrix(lat, lon), np.c_[n, e, -u], atol=1e-15)
 

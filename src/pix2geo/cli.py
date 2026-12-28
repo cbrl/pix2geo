@@ -1,4 +1,4 @@
-"""Command-line interface: ``pix2geo`` or ``python -m pix2geo``.
+"""Locate pixels from the shell with ``pix2geo`` or ``python -m pix2geo``.
 
 Example::
 

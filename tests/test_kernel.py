@@ -92,7 +92,7 @@ def test_backends_agree_on_projected_terrain(backends):
 
 
 def counting_backend():
-    """A Python backend, and a counter of the calls of each kernel function."""
+    """Count calls to each kernel function while running the Python backend."""
     calls = Counter()
 
     def counting(func):

@@ -101,7 +101,7 @@ def test_distortion_fold():
     np.testing.assert_array_equal(np.isfinite(u), expected)
     np.testing.assert_array_equal(np.isfinite(v), expected)
 
-    # No pixel gives a ray past the fold. The image corners see nothing.
+    # The corners lie beyond the fold, where the inverse is undefined.
     uu, vv = np.meshgrid(np.arange(0, 1920, 7.0), np.arange(0, 1080, 7.0))
     rays = cam.pixel_to_ray(uu, vv)
     assert np.nanmax(np.degrees(np.arccos(rays[..., 2]))) < 46.6
@@ -116,7 +116,7 @@ def test_no_fold_without_distortion_limit():
 
 
 def test_distortion_inverse_covers_the_lens_area():
-    # Random lenses: each direction inside the valid area comes back from its pixel.
+    # Valid directions should survive a round trip through pixel coordinates.
     rng = np.random.default_rng(8)
     for _ in range(40):
         k1, k2, k3 = rng.uniform([-0.4, -0.1, -0.05], [0.3, 0.2, 0.05])
@@ -130,7 +130,7 @@ def test_distortion_inverse_covers_the_lens_area():
 
 
 def test_distortion_inverse_finds_each_pixel_of_a_wide_lens():
-    # Plain Newton steps from the distorted point miss up to a half of these pixels.
+    # Starting Newton's method at the distorted point loses up to half these pixels.
     dists = [
         (-0.3, 0.02, 1e-3, -1e-3),
         (-0.38, 0.12, 5e-4, 1e-3, -0.012),

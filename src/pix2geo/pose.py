@@ -1,18 +1,22 @@
-"""Camera extrinsics: geographic position and orientation.
+"""Describe camera position and orientation in WGS84 coordinates.
 
-Frames and conventions
-----------------------
-* **Camera optical frame** (OpenCV): +X right, +Y down, +Z forward.
-* **Camera body frame** (aerospace FRD): +X forward along the optical axis,
-  +Y right, +Z down. The fixed rotation :data:`CAMERA_TO_BODY` maps optical
-  frame vectors into this frame.
-* **Local NED frame**: North, East, Down at the camera position. "Down" is
-  along the WGS84 ellipsoid normal (geodetic, not geocentric).
-* **Euler angles**: yaw, pitch, roll as intrinsic Z-Y'-X'' Tait-Bryan
-  rotations from NED to the body frame. Yaw is the heading clockwise from
-  north. Positive pitch raises the nose. Positive roll lowers the right
-  wing. With ``yaw=0, pitch=0, roll=0`` the camera looks north at the
-  horizon. With ``pitch=-90`` the camera looks straight down (nadir).
+Coordinate frames
+-----------------
+* **Optical frame (OpenCV)**
+  X points right, Y down, and Z forward.
+* **Camera body**
+  X points forward, Y right, and Z down.
+  :data:`CAMERA_TO_BODY` maps optical vectors into this frame.
+* **Local NED**
+  The axes point north, east, and down at the camera.
+  Down follows the inward normal to the WGS84 ellipsoid.
+
+Euler angles
+------------
+Yaw, pitch, and roll are intrinsic Z-Y'-X'' rotations. Yaw increases
+clockwise from north. Positive pitch raises the nose and positive roll
+lowers the right wing. Without a mount rotation, zero angles point the
+camera north along the horizon and a pitch of -90° points straight down.
 """
 
 from __future__ import annotations
@@ -157,14 +161,14 @@ class CameraPose:
         mount: RotationLike | None = None,
         alt_ref: AltRef = "ellipsoid",
     ) -> CameraPose:
-        """Pose from aerospace yaw/pitch/roll.
+        """Set the platform attitude with yaw, pitch, and roll.
 
-        The angles give the attitude of the platform body frame (FRD) in NED.
-        ``mount`` is an optional rotation from the camera body frame to the
-        platform body frame, for example the gimbal angles relative to the
-        aircraft. Use :func:`euler_rotation` to make it. Without ``mount``,
-        the camera looks along the platform forward axis, so the angles
-        describe the camera directly.
+        Angles default to degrees. Pass ``degrees=False`` for radians.
+
+        The angles rotate platform vectors into local NED. By default the
+        camera looks along the platform's forward axis. For a gimbal, pass
+        ``mount=euler_rotation(g_yaw, g_pitch, g_roll)`` to rotate camera body
+        vectors into the platform frame.
         """
         # The rotations apply right to left: optical frame to camera body,
         # camera body to platform body, then platform body to NED.
@@ -185,11 +189,10 @@ class CameraPose:
         frame: str = "NED",
         alt_ref: AltRef = "ellipsoid",
     ) -> CameraPose:
-        """Pose from a rotation that maps camera optical-frame vectors to ``frame``.
+        """Set the rotation from optical axes into NED, ENU, or ECEF.
 
-        ``rotation`` is a scipy ``Rotation``, a 3x3 matrix or an
-        ``(x, y, z, w)`` quaternion. ``frame`` is ``"NED"``, ``"ENU"`` or
-        ``"ECEF"``.
+        Set ``frame`` to the destination frame. Supply ``rotation`` as a SciPy
+        ``Rotation``, a 3×3 matrix, or an ``(x, y, z, w)`` quaternion.
         """
         rot = _as_rotation(rotation)
         frame = frame.upper()
@@ -220,9 +223,9 @@ class CameraPose:
         roll: float = 0.0,
         degrees: bool = True,
     ) -> CameraPose:
-        """Pose at a position with the optical axis pointing at a target.
+        """Aim the optical axis at a target along a straight line.
 
-        Both altitudes are heights above the WGS84 ellipsoid.
+        Both altitudes are in meters above the WGS84 ellipsoid.
         """
         # The target in local NED at the camera. Row vectors: v @ R is the same
         # as R.T @ v, the rotation from ECEF to NED.
@@ -269,10 +272,10 @@ class CameraPose:
         geoid: SupportsUndulation | None = None,
         terrain: Terrain | None = None,
     ) -> float:
-        """The camera height above the WGS84 ellipsoid.
+        """Return the camera's height above the WGS84 ellipsoid in meters.
 
-        ``alt_ref == "geoid"`` needs ``geoid``. ``alt_ref == "agl"`` needs
-        ``terrain``.
+        Supply ``geoid`` for altitudes relative to the geoid and ``terrain``
+        for heights above ground.
         """
         if self.alt_ref == "ellipsoid":
             return self.alt

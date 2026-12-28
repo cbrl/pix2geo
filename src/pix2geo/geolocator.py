@@ -1,20 +1,16 @@
-"""Pixel to geographic coordinate: the main ray casting pipeline.
+"""Trace camera rays through terrain and project geographic points into images.
 
-Pipeline
---------
-1. The camera model turns each pixel into a unit ray in the camera frame.
-2. The camera pose rotates the ray into ECEF. The ray starts at the camera
-   ECEF position.
-3. The backend kernel clips each ray to the height band of the terrain
-   (``h_min`` to ``h_max``) and to a sphere around the terrain. It cuts the
-   rest into segments of at most ``max_segment_length`` meters. It finds the
-   first intersection with the bilinear terrain surface, and converts the hit
-   point to latitude, longitude, and height. See
-   :mod:`pix2geo.backends._kernel`.
-4. Rays that miss can hit a fallback ellipsoid instead.
+From pixel to terrain
+---------------------
+1. The lens maps each pixel to a unit direction in the camera frame.
+2. The pose rotates that direction into Earth-centered, Earth-fixed (ECEF)
+   coordinates and sets the ray origin.
+3. :mod:`pix2geo.backends._kernel` finds the first terrain intersection
+   and converts it to latitude, longitude, and height.
+4. If the ray misses, an optional fallback ellipsoid can supply coordinates.
+   The result keeps the original miss status.
 
-With a refraction coefficient, the air bends each ray down a little. See
-:mod:`pix2geo._refraction`.
+See :mod:`pix2geo._refraction` for the ray model used in both directions.
 """
 
 from __future__ import annotations
@@ -54,7 +50,7 @@ def _as_pixels(pixels: ArrayLike) -> FloatArray:
 
 
 def _camera_rays(camera: CameraModel, u: FloatArray, v: FloatArray) -> FloatArray:
-    """The camera-frame rays of some pixels, with a check of what the camera gives."""
+    """Check the shape and normalization of the rays returned by the camera."""
     rays = np.asarray(camera.pixel_to_ray(u, v), dtype=float)
     if rays.shape != (*u.shape, 3):
         raise ValueError(
@@ -73,31 +69,29 @@ def _camera_rays(camera: CameraModel, u: FloatArray, v: FloatArray) -> FloatArra
 
 
 def _grid_rays(camera: CameraModel, step: int) -> FloatArray:
-    """The read-only camera-frame rays of the pixel grid of :meth:`Geolocator.image_to_geo`."""
+    """Build a read-only grid of camera-frame rays for the requested pixel spacing."""
     u = np.arange(0, camera.width, step, dtype=float)
     v = np.arange(0, camera.height, step, dtype=float)
     uu, vv = np.meshgrid(u, v)
 
-    # The view leaves an array that the camera keeps writeable.
+    # Mark only the view read-only. The camera may reuse its own buffer.
     rays = _camera_rays(camera, uu, vv).view()
     rays.setflags(write=False)
 
     return rays
 
 
-# The rays depend only on the camera and the step, so a video with one camera
-# computes them once. This matters most with lens distortion, where the inversion
-# is the slowest host step. The cache keeps the last two grids. Cameras of
-# different types can be equal (named tuples), so the type is a part of the key.
+# Reuse the last two grids to avoid inverting lens distortion on every frame.
+# Include the type because named tuples of different types can compare equal.
 _cached_grid_rays = lru_cache(maxsize=2, typed=True)(_grid_rays)
 
 
 def _image_rays(camera: CameraModel, step: int) -> FloatArray:
-    """:func:`_grid_rays`, from the cache when the camera hashes by value.
+    """Reuse a grid only when the camera hashes by value.
 
-    The default hash of a class stays the same when a parameter changes, so it
-    would find old rays in the cache. A mutable dataclass has no hash, and a frozen
-    one with an array in a field raises an error.
+    An identity hash survives changes to lens parameters and can return stale
+    rays. Some cameras are unhashable, including frozen dataclasses with array
+    fields.
     """
     if type(camera).__hash__ is object.__hash__:
         return _grid_rays(camera, step)
@@ -111,25 +105,27 @@ def _image_rays(camera: CameraModel, step: int) -> FloatArray:
 
 @dataclass
 class GeoResult:
-    """The geolocation result. All arrays have the shape of the input batch.
+    """Coordinates and status for each ray in the input batch.
+
+    Scalar fields follow the batch shape. Coordinates and range are NaN when
+    neither the terrain nor a fallback surface supplies a point. Check
+    :attr:`hit` to distinguish terrain hits from fallback points.
 
     Attributes
     ----------
     lat, lon:
-        WGS84 geodetic latitude and longitude in degrees. NaN on a miss.
+        WGS84 latitude and longitude in degrees.
     alt:
         Height above the WGS84 ellipsoid in meters.
     range:
         Slant range from the camera in meters.
     status:
-        The :class:`~pix2geo.status.RayStatus` of each ray, as uint8: a hit, or
-        the reason why the ray has no terrain point. A ray that gets its point
-        from the fallback surface keeps the reason why it missed the terrain.
+        A :class:`~pix2geo.status.RayStatus` code stored as uint8. Fallback
+        points retain the original reason for the miss.
     geoid:
-        The geoid model of the terrain, or ``None``.
+        The terrain's geoid model, or ``None``.
 
-    :attr:`ecef` and :attr:`alt_msl` are not computed until the first access,
-    because a full image does not always need them.
+    The first access to :attr:`ecef` or :attr:`alt_msl` computes and caches that field.
     """
 
     lat: FloatArray
@@ -141,15 +137,12 @@ class GeoResult:
 
     @cached_property
     def ecef(self) -> FloatArray:
-        """ECEF position in meters, shape ``(..., 3)``. NaN on a miss."""
+        """ECEF coordinates in meters, with shape ``(..., 3)``."""
         return geodetic_to_ecef(self.lat, self.lon, self.alt)
 
     @cached_property
     def alt_msl(self) -> FloatArray | None:
-        """Orthometric height (above the geoid of the terrain) in meters.
-
-        ``None`` when the terrain has no geoid model.
-        """
+        """Height above the geoid in meters, or ``None`` if the terrain has no geoid."""
         if self.geoid is None:
             return None
 
@@ -172,15 +165,14 @@ class GeoResult:
         return np.stack([self.lat, self.lon, self.alt], axis=-1)
 
     def ground_sample_distance(self, step: int) -> tuple[FloatArray, FloatArray]:
-        """Ground distance (m) of one pixel to the right, and of one pixel down.
+        """Estimate horizontal and vertical pixel spacing on the ground in meters.
 
-        This is for a result of :meth:`Geolocator.image_to_geo` with the same
-        ``step``. It is the distance between neighbor points of the grid, divided by
-        ``step``, so it needs no new rays. The last column and the last row repeat
-        the values before them. NaN where one of the two points is a miss.
+        Pass the same ``step`` used for :meth:`Geolocator.image_to_geo`. This method
+        divides the ECEF distance between adjacent grid points by that step.
+        The last column and row repeat the preceding spacing. Missing coordinates
+        or an axis with only one sample give NaN.
 
-        The distance is large where the neighbor sees terrain behind a ridge.
-        :meth:`Geolocator.ground_sample_distance` is for single pixels.
+        For individual pixels, use :meth:`Geolocator.ground_sample_distance`.
         """
         if self.lat.ndim != 2:
             raise ValueError("the result must be a pixel grid from image_to_geo")
@@ -207,25 +199,25 @@ class GeoResult:
 
 @dataclass(frozen=True)
 class HitGeometry:
-    """How the rays meet the terrain surface. The arrays have the same shape as the result.
+    """Surface geometry at each terrain hit.
 
-    All values are NaN if the ray has no terrain hit or has a hit on the
-    fallback surface.
+    Scalar fields follow the batch shape. Misses and fallback points give
+    NaN for every field.
 
     Attributes
     ----------
     normal:
-        Unit surface normal ``(east, north, up)`` at the hit, shape ``(..., 3)``. See
-        :meth:`~pix2geo.Terrain.normal_at`.
+        Unit vector in east, north, up order with shape ``(..., 3)``.
+        See :meth:`~pix2geo.Terrain.normal_at`.
     slope:
-        Angle between the surface and the horizontal (degrees).
+        Angle between the surface and the horizontal in degrees.
     grazing:
-        Angle between the ray and the surface (degrees). 90 is a ray along the
-        normal.
+        Angle between the ray and the surface in degrees. A perpendicular
+        ray has a grazing angle of 90°.
     sensitivity:
-        Horizontal distance (m) that the hit moves for 1 m of DEM height error. This
-        is a linear estimate, which is good while the hit stays in its cell. NaN when
-        the grazing angle is not positive, which can occur at a cell border.
+        Estimated horizontal shift in meters for a 1 m elevation error.
+        The linear estimate assumes the hit stays in the same cell. A
+        nonpositive grazing angle at a cell boundary gives NaN.
     """
 
     normal: FloatArray
@@ -248,22 +240,18 @@ class Geolocator:
         The longest grid-space segment, in meters. A segment is straight in the
         horizontal plane, and its height follows the curvature of the earth.
     max_range:
-        Optional largest slant range in meters. Rays that do not hit
-        within this range miss.
+        Maximum slant range in meters, or ``None`` for no limit.
     refraction:
-        The refraction coefficient ``k`` of the air at sea level, from 0 to 0.5. It
-        is the curvature of a horizontal ray, in units of the curvature of the earth.
-        The bend gets smaller with the height. 0 (the default) gives straight rays.
-        0.13 is a usual value for visible light in the daytime, and 0.17 is the value
-        of the standard atmosphere.
+        Ratio of horizontal ray curvature at sea level to Earth's curvature
+        (0 to 0.5). Zero gives straight rays. Typical values are 0.13 for
+        daytime visible light and 0.17 for a standard atmosphere. The model
+        reduces curvature with altitude.
     batch_size:
         The largest number of rays in one kernel call. This limits the
         memory use for very large batches.
 
-    The ``camera`` of each method is a :class:`~pix2geo.CameraIntrinsics`, or any
-    object with the members of :class:`~pix2geo.CameraModel`.
-
-    Many threads can share one geolocator, because its methods do not change it.
+    Use :class:`~pix2geo.CameraIntrinsics` or any camera that implements
+    :class:`~pix2geo.CameraModel`. Threads can share a geolocator.
     """
 
     def __init__(
@@ -306,11 +294,10 @@ class Geolocator:
         *,
         fallback_height: float | None = None,
     ) -> GeoResult:
-        """Geolocate one pixel ``(u, v)`` or an array of pixels ``(..., 2)``.
+        """Locate one pixel ``(u, v)`` or a batch of pixels with shape ``(..., 2)``.
 
-        ``fallback_height`` is an optional WGS84 ellipsoidal height. Rays
-        that miss the terrain model then hit the ellipsoid grown by that
-        height (``hit`` stays False for them).
+        Set ``fallback_height`` in meters to try an ellipsoid expanded by that
+        amount when a ray misses the terrain. A fallback point has ``hit=False`.
         """
         px = _as_pixels(pixels)
 
@@ -328,11 +315,10 @@ class Geolocator:
         *,
         fallback_height: float | None = None,
     ) -> GeoResult:
-        """Geolocate a regular grid of pixels over the whole image.
+        """Sample every ``step`` rows and columns, starting at pixel (0, 0).
 
-        The result has shape ``(ceil(height/step), ceil(width/step))``. The
-        camera-frame rays of the grid stay in a cache for the next frame, when
-        the camera hashes by value (see :class:`~pix2geo.CameraModel`).
+        The batch shape is ``(ceil(height/step), ceil(width/step))``. Cameras
+        that hash by value can reuse the same ray grid across frames.
         """
         rays = _image_rays(camera, int(step))
         dirs = pose.rays_to_ecef(rays)
@@ -347,13 +333,12 @@ class Geolocator:
         *,
         fallback_height: float | None = None,
     ) -> GeoResult:
-        """Intersect ECEF rays with the terrain.
+        """Trace rays from ECEF origins along ECEF directions.
 
-        ``origins`` and ``directions`` have shape ``(3,)`` or ``(..., 3)``, and
-        they broadcast against each other. Thus many rays can share one
-        origin (a camera), and many origins can share one direction (parallel
-        rays). ``directions`` does not need unit length. With refraction, these are
-        the directions at the origins.
+        Both inputs accept shape ``(3,)`` or ``(..., 3)`` and broadcast together.
+        Share an origin for camera rays or a direction for parallel rays.
+        Directions need no normalization. With refraction, supply the initial
+        direction at each origin.
         """
         o = np.asarray(origins, dtype=float)
         d = np.asarray(directions, dtype=float)
@@ -426,15 +411,14 @@ class Geolocator:
         *,
         fallback_height: float | None = None,
     ) -> tuple[FloatArray, FloatArray]:
-        """Ground distance (m) from each pixel to its right and to its lower neighbor.
+        """Measure ground spacing to the right and down in meters per pixel.
 
-        ``pixels`` and ``fallback_height`` are the same as in :meth:`pixel_to_geo`.
-        Both arrays have the shape of the pixel batch. NaN where the pixel or its
-        neighbor misses. The distance is large where the neighbor sees terrain
-        behind a ridge.
+        Each input pixel and its two neighbors cost three rays in total.
+        The two output arrays follow the pixel batch shape. Missing coordinates
+        give NaN. A large spacing can indicate a depth change across a ridge.
 
-        This casts three rays for each pixel. For a whole image,
-        :meth:`GeoResult.ground_sample_distance` needs no new rays.
+        For an existing image grid, :meth:`GeoResult.ground_sample_distance`
+        reuses the coordinates without tracing more rays.
         """
         # One call for each pixel, its right neighbor and its lower neighbor.
         offsets = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
@@ -445,10 +429,9 @@ class Geolocator:
         return spacing[..., 0], spacing[..., 1]
 
     def hit_geometry(self, origins: CameraPose | ArrayLike, result: GeoResult) -> HitGeometry:
-        """Calculate the geometric properties of the ray-surface intersection point.
+        """Compute surface and viewing angles at terrain hits in ``result``.
 
-        ``result`` comes from a method of this geolocator. ``origins`` is the camera
-        pose, or the ECEF ray origins of :meth:`rays_to_geo`.
+        Pass the pose or the ECEF origins used in :meth:`rays_to_geo` as ``origins``.
         """
         if isinstance(origins, CameraPose):
             origins = self.camera_position_ecef(origins)
@@ -501,9 +484,10 @@ class Geolocator:
         shape: tuple[int, ...],
         fallback_height: float | None,
     ) -> GeoResult:
-        """Geolocate the flat rays ``o + t d``, and give the result the batch ``shape``.
+        """Trace flattened rays and restore the batch shape.
 
-        ``d`` has unit rows. ``o`` has one row for each ray, or one row for all.
+        Each row of ``d`` is a unit vector. Supply one shared origin in ``o``
+        or one row per ray.
         """
         # The kernel gives the ray parameter where each ray stops, the geodetic
         # coordinates of each hit, and the status. Only a hit has a range.

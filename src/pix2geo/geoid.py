@@ -1,12 +1,13 @@
-"""Geoid models: the offset between orthometric (MSL) and ellipsoidal heights.
+"""Convert between orthometric (MSL) and WGS84 ellipsoidal heights.
 
 The undulation ``N`` relates the two height systems:
 ``h_ellipsoid = H_orthometric + N``.
 
-Most global elevation products (DTED, SRTM, Copernicus GLO-30) give
-orthometric heights above the EGM96 or EGM2008 geoid. The library works
-with WGS84 ellipsoidal heights, so a :class:`~pix2geo.terrain.Terrain` made
-from such a product needs a geoid model.
+
+Many global elevation products (DTED, SRTM, Copernicus GLO-30) give
+orthometric heights above a geoid such as EGM96 or EGM2008. The library works
+with WGS84 ellipsoidal heights, so use the geoid named in the dataset metadata
+in these cases.
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ GeoidSpec = Union[None, float, PathLike, SupportsUndulation]
 
 
 class GeoidModel:
-    """Base class. Subclasses give the undulation ``N`` in meters."""
+    """Geoid models supply the local undulation in meters."""
 
     def undulation(self, lat: ArrayLike, lon: ArrayLike) -> FloatArray:  # pragma: no cover
         raise NotImplementedError
@@ -58,13 +59,13 @@ class GeoidModel:
     def to_ellipsoidal(
         self, lat: ArrayLike, lon: ArrayLike, h_orthometric: ArrayLike
     ) -> FloatArray:
-        """Orthometric height to WGS84 ellipsoidal height."""
+        """Add the geoid undulation to get WGS84 ellipsoidal height."""
         return np.asarray(h_orthometric, float) + self.undulation(lat, lon)
 
     def to_orthometric(
         self, lat: ArrayLike, lon: ArrayLike, h_ellipsoidal: ArrayLike
     ) -> FloatArray:
-        """WGS84 ellipsoidal height to orthometric height."""
+        """Subtract the geoid undulation to get orthometric height."""
         return np.asarray(h_ellipsoidal, float) - self.undulation(lat, lon)
 
 
@@ -190,7 +191,7 @@ class PyprojGeoid(GeoidModel):
 
 
 def resolve_geoid(spec: GeoidSpec) -> SupportsUndulation | None:
-    """Turn a user geoid specification into a geoid model.
+    """Resolve the terrain's geoid setting.
 
     * ``None``: no geoid (heights are already ellipsoidal).
     * a number: :class:`ConstantGeoid`.

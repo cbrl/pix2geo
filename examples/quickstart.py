@@ -1,10 +1,9 @@
-"""Geolocate image pixels on a DEM.
+"""Locate the center and corners of a 4K image and check the round trip.
 
-Run with your own DEM::
+Run without arguments to generate terrain near Boulder, Colorado.
+To use your own DEM, specify its path and height reference::
 
     python examples/quickstart.py path/to/dem.tif --geoid egm96
-
-Without a path, the script makes a synthetic DEM near Boulder, Colorado.
 """
 
 from __future__ import annotations
@@ -60,11 +59,11 @@ def main() -> None:
     terrain = Terrain.from_file(dem, geoid=args.geoid)
     print(terrain)
 
-    # The camera is above the center of the DEM.
+    # Center the camera over whichever DEM we loaded.
     w, s, e, n = terrain.bounds_wgs84()
     lat, lon = (s + n) / 2, (w + e) / 2
 
-    # A 4K camera, 1000 m above the terrain, looking north-east and down 30 degrees.
+    # Look northeast, 30 degrees below horizontal, from 1,000 m above ground.
     cam = CameraIntrinsics.from_fov(3840, 2160, hfov=65)
     pose = CameraPose.from_euler(lat, lon, 1000.0, yaw=45, pitch=-30, roll=0, alt_ref="agl")
     geo = Geolocator(terrain, backend="auto")
@@ -84,12 +83,12 @@ def main() -> None:
     for (u, v), la, lo, al, rg in zip(pixels, res.lat, res.lon, res.alt, res.range):
         print(f"({u:6.1f},{v:6.1f}) {la:12.7f} {lo:12.7f} {al:9.2f} {rg:10.1f}")
 
-    # Project the hits back into the image: this checks the round trip.
+    # Each hit should project back to its original pixel.
     u, v, visible = geo.geo_to_pixel(cam, pose, res.lat, res.lon, res.alt)
     err = np.hypot(u - pixels[:, 0], v - pixels[:, 1])
     print(f"\nround-trip pixel error: max {np.nanmax(err):.2e} px")
 
-    # A whole frame, every 4th pixel.
+    # Sample every fourth row and column.
     full = geo.image_to_geo(cam, pose, step=4)
     print(f"full frame: {full.lat.size:,} rays, {full.hit.mean():.1%} hit the terrain")
 

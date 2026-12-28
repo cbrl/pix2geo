@@ -11,11 +11,11 @@ from ._typing import ArrayLike, BoolArray, FloatArray, IntArray
 def _find_cells(
     shape: tuple[int, ...], x: FloatArray, y: FloatArray
 ) -> tuple[BoolArray, IntArray, IntArray, FloatArray, FloatArray]:
-    """The cell of each point, and the position of the point in it.
+    """Locate each point within a grid cell.
 
-    Returns ``(ok, i, j, u, v)``. ``ok`` is True for the points on the grid, and the
-    other arrays have one entry for each of these. ``(i, j)`` is the row and the
-    column of the cell. ``u`` and ``v`` go from 0 to 1 along x and y.
+    Return ``(ok, i, j, u, v)``. The mask ``ok`` identifies points on the grid.
+    Only those points have entries in the remaining arrays. Indices i and j
+    select the row and column. Fractions u and v run from 0 to 1 along x and y.
     """
     rows, cols = shape
     ok = np.asarray((x >= 0) & (x <= cols - 1) & (y >= 0) & (y <= rows - 1))

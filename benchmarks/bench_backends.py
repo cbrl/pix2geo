@@ -65,7 +65,7 @@ def main() -> None:
             geo = Geolocator(terrain, backend=name)
             px = pixels
 
-			# For the Python backend, we only test a subset of rays to avoid long runtimes.
+			# Sample a smaller batch to keep the Python benchmark practical.
             if name == "python":
                 px = pixels[np.random.default_rng(1).choice(n, args.python_rays, replace=False)]
 

@@ -1,4 +1,4 @@
-"""Digital elevation model loading and grid coordinate conversion."""
+"""Load elevation rasters and map between WGS84 coordinates and raster cells."""
 
 from __future__ import annotations
 
@@ -79,21 +79,19 @@ class Terrain:
         source vertical datum). ``"interpolate"`` fills holes with
         :func:`rasterio.fill.fillnodata`.
     geoid_max_grid:
-        The geoid is evaluated on a sparse grid of at most this many points
-        on each axis and interpolated between. The geoid is smooth, so this
-        loses no accuracy and saves time on large rasters.
+        Maximum number of geoid samples per axis. Interpolating between
+        samples reduces the cost of loading large rasters.
 
     Surface model
     -------------
-    The terrain surface is the bilinear interpolation of the elevation posts.
-    The posts sit at the raster pixel centers. Grid coordinates ``(x, y)`` are
-    fractional (column, row) indices with integer values at pixel centers. A
-    *cell* ``(i, j)`` is the square between the four posts ``(i, j)``,
-    ``(i, j+1)``, ``(i+1, j)`` and ``(i+1, j+1)``. A raster with ``R x C`` posts
-    has ``(R-1) x (C-1)`` cells. A cell with a nodata post is a hole.
+    Each pixel center supplies one elevation sample (a post). Integer grid
+    coordinates identify posts by column and row. Between posts, heights
+    vary bilinearly. Four neighboring posts define one cell, so a raster
+    with R rows and C columns has (R-1)x(C-1) cells. A missing post leaves
+    a hole in every cell that touches it.
 
-    All heights inside a :class:`Terrain` are WGS84 ellipsoidal heights. The
-    loader adds the geoid undulation to orthometric (MSL) source data.
+    The loader converts orthometric heights to WGS84 ellipsoidal heights
+    by adding the geoid undulation.
     """
 
     #: Largest lookup table size on each axis (projected CRSs only).
@@ -243,21 +241,17 @@ class Terrain:
         fill_nodata: FillNodata = None,
         geoid_max_grid: int = 512,
     ) -> Terrain:
-        """Mosaic several rasters (e.g. DTED tiles) into one terrain.
+        """Combine north-up rasters in a common CRS.
 
-        Each source is a path or an open dataset, as for :meth:`from_file`.
-        All the rasters must be north-up and use the same CRS. The other
-        parameters are the same as for :meth:`from_file`.
-
-        Tiles whose posts line up are directly copied. A mosaic of tiles with
-        different spacings uses the finest spacing, with bilinear interpolation
-        for the others.
+        Pass paths or open datasets as in :meth:`from_file`. Aligned tiles
+        copy directly into the mosaic. If resolutions differ, the loader uses
+        the finest spacing and resamples coarser tiles by bilinear interpolation.
         """
         sources = list(sources)
         if not sources:
             raise ValueError("no files given")
 
-        # The stack closes the datasets that it opened, also on an error.
+        # Close only datasets opened here, even if a later tile fails to load.
         with ExitStack() as stack:
             datasets = [stack.enter_context(_raster.opened(s)) for s in sources]
 
@@ -338,14 +332,13 @@ class Terrain:
         return h - self.geoid.undulation(lat, lon)
 
     def normal_at(self, lat: ArrayLike, lon: ArrayLike, *, smooth: bool = False) -> FloatArray:
-        """Unit surface normal ``(east, north, up)`` at lat/lon, shape ``(..., 3)``.
+        """Return unit normals in east, north, up order with shape ``(..., 3)``.
 
-        This is the exact normal of the bilinear surface that the rays hit. It
-        jumps at the border between two cells. NaN outside the data.
+        By default the normal follows the bilinear surface exactly and can
+        change abruptly at cell boundaries. Missing heights give NaN.
 
-        With ``smooth=True``, the slopes are the mean over one post to each side.
-        They have no jumps, so shading does not show the cells. Next to a hole and
-        at the raster edge, the slopes are those of the cell.
+        For shading, ``smooth=True`` averages slopes over one post on each side.
+        At raster edges and next to holes, it uses the local cell slope.
         """
         lat, lon = np.broadcast_arrays(np.asarray(lat, float), np.asarray(lon, float))
         x, y = self.lonlat_to_grid(lon, lat)
@@ -417,10 +410,10 @@ class Terrain:
         return self._grid_mapping
 
     def bounding_sphere(self) -> tuple[FloatArray, float]:
-        """The ECEF center and the radius (m) of a sphere that holds the terrain.
+        """Return the ECEF center and radius in meters of the clipping sphere.
 
-        It holds each point over the raster between ``h_min`` and ``h_max``. The
-        kernels clip the rays to it. It is not the smallest possible sphere.
+        The sphere encloses the raster footprint at all elevations from
+        ``h_min`` to ``h_max``. It need not be the smallest such sphere.
         """
         if self._bounding_sphere is None:
             self._bounding_sphere = self._find_bounding_sphere()
@@ -499,10 +492,10 @@ class Terrain:
         return 0 <= x <= cols - 1 and 0 <= y <= rows - 1
 
     def _lattice_pole(self, lat: FloatArray) -> int:
-        """The pole (1 or -1) whose plane suits the lookup tables, or 0 for lon/lat.
+        """Choose a lookup plane from the raster outline latitudes.
 
-        ``lat`` holds the latitudes of the raster outline. The polar plane is for
-        a raster that holds a pole, and for a raster that comes near one.
+        Use a polar plane near or across a pole (1 for north, -1 for south).
+        Elsewhere use longitude and latitude (0).
         """
         for pole in (1, -1):
             if self._holds_pole(pole):
@@ -583,10 +576,10 @@ class Terrain:
 
 
 def _as_height_grid(heights: ArrayLike, nodata: float | None) -> HeightGrid:
-    """A float32 copy of ``heights`` with NaN at each nodata post.
+    """Copy elevations to float32 and mark missing posts with NaN.
 
-    The masked entries of a masked array, the non-finite values and the
-    ``nodata`` value are nodata.
+    Missing posts include masked entries, nonfinite values, and matches
+    for the supplied ``nodata`` sentinel.
     """
     # np.array drops the mask of a masked array, so fill the masked entries first.
     h = np.array(np.ma.asarray(heights, dtype=np.float32).filled(np.nan), dtype=np.float32)

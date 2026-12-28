@@ -23,11 +23,7 @@ if TYPE_CHECKING:
 
 @contextmanager
 def opened(source: RasterSource) -> Generator[DatasetReader, None, None]:
-    """Provides ``source`` (a path or dataset) as an open dataset.
-
-    A path opens here and closes after use. An open dataset belongs to the
-    caller, so it stays open.
-    """
+    """Yield a rasterio dataset and close it only if we opened it from a path."""
     if not isinstance(source, (str, os.PathLike)):
         yield source
         return
@@ -137,15 +133,15 @@ def read_mosaic(
     band: int = 1,
     bounds: Sequence[float] | None = None,
 ) -> tuple[NDArray[np.float32], Affine]:
-    """Read north-up rasters of the same CRS into one grid. Returns the heights and the transform.
+    """Merge north-up rasters in a common CRS and return heights and transform.
 
-    Rasters whose pixels line up are copied without a change. When the rasters
-    have different pixel sizes or offsets, the mosaic gets the finest spacing on
-    each axis, and the other rasters are interpolated bilinearly. The first raster
-    with data at a post wins. Posts without data are NaN.
+    Copies aligned samples directly. For different resolutions or offsets,
+    uses the finest spacing on each axis and resample bilinearly. At overlaps,
+    keeps the first valid sample. Leaves uncovered posts as NaN.
 
-    ``bounds`` is an optional ``(left, bottom, right, top)`` in the CRS. Only this
-    area is read, rounded out to whole pixels plus one, like :func:`padded_window`.
+    To restrict the read, pass ``(left, bottom, right, top)`` in raster
+    coordinates. These are rounded outward to whole pixels and include one extra
+    pixel, as in :func:`padded_window`.
     """
     # Collect the rasters that share a grid. Their mosaic is continuous, so the
     # interpolation below has no seams between them.
@@ -235,7 +231,7 @@ def _paste(
     cols: tuple[int, int],
     rows: tuple[int, int],
 ) -> NDArray[np.float32]:
-    """The posts ``rows`` x ``cols`` of the grid of ``group``. The first data wins."""
+    """Read the requested block, taking the first valid elevation at each post."""
     from rasterio.windows import Window
 
     out = np.full((rows[1] - rows[0], cols[1] - cols[0]), np.nan, dtype=np.float32)

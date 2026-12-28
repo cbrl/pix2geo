@@ -27,7 +27,7 @@ PIXELS = [[320.0, 240.0], [100.0, 400.0], [600.0, 50.0]]
 
 
 def view(pose=POSE, camera=CAM, **extra):
-    """The camera and pose part of a request, as the page sends it."""
+    """Build the camera and pose fields that the browser sends."""
     return {"camera": _camera_json(camera), "pose": _pose_json(pose), **extra}
 
 
@@ -184,8 +184,8 @@ def test_locate_outside_the_lens_area(session):
     assert res["pixel"] is None
 
 
-# Runs functions of the page's camera.js. The input is a list of cameras with pixels
-# and normalized points. JSON has no NaN and no infinity, so both become null.
+# Compare camera.js with the Python model for the same pixels and normalized
+# points. Encode NaN and infinity as null because JSON cannot represent them.
 LENS_SCRIPT = """
 import { readFileSync } from 'node:fs';
 import * as page from './camera.mjs';

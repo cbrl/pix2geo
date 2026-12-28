@@ -1,4 +1,4 @@
-"""The outcome of a ray cast."""
+"""Outcomes of terrain intersection tests."""
 
 from __future__ import annotations
 
@@ -14,23 +14,23 @@ class RayStatus(IntEnum):
     values indicate why a ray has no terrain point.
     """
 
-    #: The pixel has no ray, for example outside the valid area of the lens model.
+    #: The lens model cannot map this pixel to a ray.
     INVALID = 0
 
-    #: The ray met the terrain surface from above.
+    #: The ray intersected the terrain from above.
     HIT = 1
 
-    #: The ray went above the highest terrain of the DEM.
+    #: The ray rose above the highest elevation in the DEM.
     SKY = 2
 
-    #: The ray ended outside the DEM, or it came into the DEM below the surface.
+    #: The ray ended outside the DEM or entered it below the surface.
     OUTSIDE = 3
 
-    #: The ray went below the surface in an area without data.
+    #: The ray emerged from a gap in the data below the surface.
     HOLE = 4
 
     #: The ray started below the terrain surface.
     UNDERGROUND = 5
 
-    #: The ray reached the largest range above the DEM, before it hit anything.
+    #: The ray reached the range limit while still above the DEM.
     MAX_RANGE = 6

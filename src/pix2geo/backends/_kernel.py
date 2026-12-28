@@ -1,71 +1,63 @@
-"""Ray / heightfield intersection kernel, shared by all the backends.
+"""Find the first terrain crossing along each ECEF ray.
 
-The kernel is plain Python in the subset that both Numba and ``cupyx.jit``
-compile. The function :func:`build_kernels` makes a copy of the kernel with a
-given ``jit`` decorator, so all the backends run the same algorithm:
+Backends
+--------
+All backends share the same Python source. Keep the kernel within the
+subset that both Numba and CuPy can compile. :func:`build_kernels` applies
+a different decorator for each backend.
 
-* The Python backend passes an identity decorator.
-* The Numba backend passes ``numba.njit``.
-* The CuPy backend passes ``cupyx.jit.rawkernel(device=True)``. It also
-  passes CuPy ufuncs in place of the ``math`` module, because ``cupyx.jit``
-  cannot compile ``math`` functions. See :class:`KernelMath`.
+* Python uses an identity decorator.
+* Numba uses ``numba.njit``.
+* CuPy uses ``cupyx.jit.rawkernel(device=True)``. :class:`KernelMath`
+  supplies CuPy ufuncs because the CUDA compiler cannot translate
+  Python's math module.
 
 Algorithm
 ---------
-Each ray is a straight line in ECEF. The kernel clips it to the height band of
-the terrain (two ray / ellipsoid intersections) and to a sphere around the
-terrain. It cuts the rest into equal segments (see :func:`make_ray_limits`). For
-each segment, the kernel:
+1. **Clip the ray.** Restrict the search to the terrain's elevation band
+   and bounding sphere. Divide the remaining path into equal segments
+   (see :func:`make_ray_limits`).
+2. **Map each segment to the grid.** Use two Bowring iterations to convert
+   each endpoint from ECEF to geodetic coordinates. Map longitude and
+   latitude to column and row. Interpolate both linearly within the segment.
+   A parabola approximates ellipsoidal height as Earth curves away.
+3. **Search the quadtree.** Start at the finest level where the segment
+   fits in a block of at most 2 × 2 nodes. Visit nodes depth first,
+   nearest first.
 
-1. Converts the segment end point from ECEF to geodetic coordinates
-   (Bowring's method, two iterations), then to raster grid coordinates
-   ``(x, y)``. The third grid coordinate ``z`` is the ellipsoidal height.
-   Between the ends, ``x`` and ``y`` are linear. ``z`` is a parabola, because
-   the earth curves away from the straight ray.
-2. Walks the max quadtree for the grid-space segment, depth-first and
-   near-to-far. The walk starts at the smallest nodes that hold the segment in
-   a block of at most 2 x 2 nodes:
+   a. Clip the segment to the node's footprint with a slab test.
+   b. Skip the entire subtree if the clipped segment stays above the
+      node's maximum elevation.
+   c. At a leaf, read the four corner posts and solve a quadratic for
+      the intersection with the bilinear surface.
 
-   a. Clip the segment against the node footprint (slab test).
-   b. Skip the node when the clipped segment stays above the node maximum.
-      This rejects large empty areas in one step.
-   c. At a leaf cell, get the maximum from the four corner posts, because the
-      quadtree does not store it. Then solve the exact segment / bilinear-patch
-      intersection. This is a quadratic equation in the segment parameter.
+4. **Return the first crossing from above.** The traversal order makes
+   this the nearest hit. Evaluate the ECEF ray at the hit parameter and
+   convert the point to latitude, longitude, and height.
 
-The visit order is near-to-far, so the first leaf hit is the nearest hit.
-The kernel maps the hit back onto the exact ECEF ray parameter, and converts
-the hit point to geodetic coordinates.
+If a ray enters a cell below the surface, the crossing location is
+unknown. Stop and report whether the ray started underground, crossed
+a hole, or entered from outside the raster.
 
-A hit is a crossing of the surface from above. The surface is continuous over
-neighbor cells with data, so a ray can only be below the surface at the start of
-a cell when it started there, or when it came from a hole or from outside the
-raster. Such a ray has no known surface crossing, so it stops without a hit. Its
-:class:`~pix2geo.status.RayStatus` gives the reason.
-
-Step 2 uses grid coordinates relative to a grid point near the segment start,
-which keeps the coordinates small. This enables GPU backends to use 32-bit
-numeric types for significant speed gains compared to 64-bit types.
+Step 3 uses coordinates relative to a grid point near the segment start.
+This keeps the values small enough for single precision on the GPU.
 
 Refraction
 ----------
-When a refraction coefficient is specified, the ray bends down. The ray parameter
-is still the distance along the straight ray, and the kernel adds an offset to
-each point:
-
-* The clip uses the straight ray with limits that hold each possible bent ray.
-* :func:`bend_to` gives the bend from the camera to the start of the clipped part.
-* The loop over the segments then adds each segment's bend. In a segment, the
-  bent ray is a parabola. It makes the parabola of the earth curvature flatter.
+The ray parameter measures distance along the initial direction even
+when the path bends. Expand the clipping limits to include possible
+curved paths. :func:`bend_to` computes the offset up to the first
+segment. Each subsequent segment adds a parabolic correction that
+partly offsets Earth's curvature.
 
 Grid mapping
 ------------
-``params`` is a float64 vector that is created by :func:`make_grid_params`:
+:func:`make_grid_params` packs the mapping into a float64 vector.
 
 * ``params[P_AFFINE:P_AFFINE + 6]``: affine ``(A, B, C, D, E, F)`` from
   (lon, lat) in degrees to fractional indices ``u = A*lon + B*lat + C`` and
   ``v = D*lon + E*lat + F``.
-* ``params[P_WRAP]``: centre longitude for wrap-around, or NaN for no wrap.
+* ``params[P_WRAP]``: center longitude for wrap-around, or NaN for no wrap.
 * ``params[P_MODE]``: ``MODE_AFFINE`` when ``(u, v)`` are grid coordinates.
   ``MODE_LUT`` when ``(u, v)`` address the lookup tables ``lut_x`` and
   ``lut_y``, which hold grid coordinates on a regular lon/lat lattice (for
@@ -77,8 +69,8 @@ Grid mapping
   The affine then maps from polar plane coordinates in place of (lon, lat).
 * ``params[P_A]``, ``params[P_B]``, ``params[P_E2]``, ``params[P_EP2]``:
   ellipsoid semi-major and semi-minor axes, and first and second
-  eccentricity squared. The kernel gets all four, so it does not compute
-  ``b`` and ``ep2`` for each point.
+  eccentricity squared. Precompute all four to avoid deriving ``b``
+  and ``ep2`` at every point.
 """
 
 from __future__ import annotations
@@ -233,10 +225,10 @@ S_CONTINUE = -1
 NO_HIT = -1.0
 BELOW = -2.0
 
-#: A segment that starts a cell less than this distance (meters) below the
-#: surface is on the surface. It covers round-off, which grows with the relief
-#: of the cell, mostly in the float32 walk. Thus the second term is a fraction
-#: of the height range of the cell.
+#: Treat small negative clearances at cell entry as surface contact.
+#: Roundoff increases with local relief, especially in float32. The
+#: tolerance combines a fixed distance in meters with a fraction of
+#: the cell's elevation range.
 SURFACE_TOL = 0.01
 SURFACE_TOL_RELIEF = 1e-3
 
@@ -299,11 +291,11 @@ def make_ray_limits(
 
 
 def stack_size(num_levels: int) -> int:
-    """Traversal stack entries that a quadtree with ``num_levels`` levels needs.
+    """Bound the number of stack entries for depth-first traversal.
 
-    The walk starts with at most 4 nodes, or with the root. Each pop pushes at
-    most 4 children, so the depth-first stack never holds more than
-    ``3 * num_levels + 1`` nodes.
+    The root occupies one slot. Replacing a node with up to four children
+    adds at most three slots per level. The same bound covers starting
+    with up to four nodes below the root.
     """
     return 4 * num_levels + 4
 
@@ -816,14 +808,11 @@ def clip_ray(
     bend: float,
     t_air: float,
 ) -> tuple[float, float, float]:
-    # The ray parameter interval [t0, t1] where the ray can be over the raster
-    # and in its height band, inside the largest range. This removes the empty
-    # space above and around the terrain, which can be hundreds of kilometers.
-    # The interval is empty (not t1 > t0) when there is no such part.
-    # The third value is the end of the interval before the clip to the sphere.
-    # It is larger than t1 only when the ray ends outside the raster.
-    # The air bends the ray by at most the curvature bend, from t_air on. The
-    # interval holds the ray for each bend from zero to this limit.
+    # Clip to the elevation band, bounding sphere, and range limit.
+    # The interval is empty unless t1 > t0. Return the endpoint before
+    # sphere clipping as well. If it exceeds t1, the ray ends outside
+    # the raster. From t_air onward, allow for any bend between zero
+    # and the maximum curvature correction.
 
     # The band is the shell between two grown ellipsoids.
     a = params[P_A]
@@ -862,9 +851,9 @@ def clip_ray(
     oy = oy - limits[L_CENTER + 1]
     oz = oz - limits[L_CENTER + 2]
     if bottom_in <= 0.0 and bottom_out >= 0.0:
-        # The camera is below the band, so it can be under the raster but
-        # outside the sphere. Its ray must start at the camera to give the
-        # correct state. Thus use a sphere that holds the camera too.
+        # A camera below the band can lie under the raster but outside
+        # its bounding sphere. Include the camera so clipping preserves
+        # the initial underground status.
         r = r + math.sqrt(ox * ox + oy * oy + oz * oz)
 
     # Clip the rest to the sphere. The sphere grows by the largest offset of the
@@ -1025,10 +1014,10 @@ def trace_one(
     # equal segments that are each at most limits[L_SEGMENT] long.
     t_start, t_end, t_band = clip_ray(ox, oy, oz, dx, dy, dz, params, limits, bend, t_air)
     if not t_end > t_start:
-        # The ray gets to the height band, but not to the raster.
+        # The ray reaches the elevation band outside the raster.
         if t_end < t_band:
             return math.nan, S_OUTSIDE, ex, ey, ez
-        # The ray does not get to the band: it is too short, or it stays above.
+        # The range limit or the ray's altitude keeps it above the band.
         if t_end == limits[L_T_MAX]:
             return math.nan, S_MAX_RANGE, ex, ey, ez
         return math.nan, S_SKY, ex, ey, ez
@@ -1091,9 +1080,8 @@ def trace_one(
                 ta, tb, au, av, bu, bv, params, lut_x, lut_y,
             )  # fmt: skip
 
-        # Skip a segment outside the lookup tables, and a segment with both ends
-        # on the same outer side of the raster. Thus the walk only gets
-        # coordinates near the raster, which fit in int32.
+        # Reject segments outside the lookup table or entirely beyond
+        # one raster edge. This keeps traversal indices within int32.
         finite = math.isfinite(px + py) and math.isfinite(qx + qy)
         overlaps = (
             (px >= 0.0 or qx >= 0.0) and (px <= cols or qx <= cols)
@@ -1120,10 +1108,9 @@ def trace_one(
                 real(curve), stack,
             )  # fmt: skip
 
-            # The walk gives the stop as a fraction of the segment. Convert it
-            # to the ray parameter. Only the first segment starts at the
-            # camera. A later segment that starts below the surface comes from
-            # a hole that ends exactly there.
+            # Convert the segment fraction to the ray parameter. Only the
+            # first segment can start underground at the camera. A later
+            # segment that starts below terrain has just left a hole.
             if state != S_CONTINUE:
                 if state == S_UNDERGROUND and k > 0:
                     state = S_HOLE
@@ -1142,9 +1129,8 @@ def trace_one(
         ay = by
         az = bz
 
-    # No stop. The end point (ax, ay, az) of the ray gives the reason. NaN
-    # coordinates compare False. A ray that leaves the sphere is not over the
-    # raster at its end.
+    # Classify the miss from the endpoint. Leaving the sphere implies
+    # leaving the raster. NaN coordinates also fail the bounds check.
     if t_end < t_band or not (ax >= 0.0 and ax <= cols and ay >= 0.0 and ay <= rows):
         return math.nan, S_OUTSIDE, ex, ey, ez
     if t_end == limits[L_T_MAX]:
@@ -1224,9 +1210,8 @@ def trace_rays(
     n = dirs.shape[0]
     size = 4 * shp.shape[0] + 4  # stack_size(num_levels)
 
-    # Each ray has its own traversal stack, so the rays can run in parallel.
-    # The prange index of Numba is unsigned, and Numba mixes unsigned and
-    # signed integers into float64. Thus the index becomes int64.
+    # Give each ray a private stack. Cast Numba's unsigned prange index
+    # to int64 before mixing it with signed indices to avoid float64 promotion.
     for r in prange(n):
         stack = np.empty((size, 3), np.int64)
         ray = np.int64(r)

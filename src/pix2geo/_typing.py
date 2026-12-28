@@ -1,4 +1,4 @@
-"""Type aliases for the values that pass between the modules."""
+"""Shared types for raster data, coordinates, and kernel arrays."""
 
 from __future__ import annotations
 

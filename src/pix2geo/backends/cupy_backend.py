@@ -1,26 +1,22 @@
-"""CuPy backend. Compiles the shared kernel to CUDA with ``cupyx.jit``.
+"""Compile the shared ray tracer for CUDA with ``cupyx.jit``.
 
-Importing this module raises ``ImportError`` when CuPy is not installed. The
-:func:`check_usable` check also needs a CUDA device and a working compiler.
+Import requires CuPy. :func:`check_usable` also checks the device and
+compiler. :data:`CUPY_MATH` supplies ufuncs that the JIT can translate.
 
-Differences from the CPU backends
----------------------------------
-* The quadtree walk uses float32 and int32, because consumer GPUs run 64-bit
-  math at a small fraction of the 32-bit rate. The geodetic math stays
-  float64. This makes the kernel about 6x faster.
-* ``cupyx.jit`` compiles CuPy ufuncs, not ``math`` functions. The kernel
-  therefore gets :data:`CUPY_MATH`.
-* ``cupyx.jit`` has no thread-local arrays. Each thread gets its traversal
-  stack from one buffer in device memory, and it traces rays in a
-  grid-stride loop. The buffer puts the same stack entry of adjacent
-  threads side by side, so their memory accesses coalesce.
+Precision and accuracy
+----------------------
+The quadtree traversal uses float32 and int32 for speed on consumer GPUs.
+Geodetic calculations retain double precision. Mixed precision gave about
+a sixfold speedup in testing. Rounding, fused multiply-add operations,
+and CUDA math functions can shift hits relative to the CPU. Most shifts
+are below 1 mm. At grazing angles even a small elevation change can move
+the intersection much farther along the ray.
 
-Accuracy
---------
-The float32 walk, FMA operations and the CUDA math functions make the hits
-differ slightly from the CPU backends. Most hits are less than 1 mm apart.
-A ray that only grazes the terrain can move further, because any small
-change (also 1 mm of DEM noise) moves its hit far.
+Traversal stacks
+----------------
+Each thread traces rays in a grid-stride loop. Since ``cupyx.jit`` lacks
+thread-local arrays, all traversal stacks share a device buffer. Adjacent
+threads access adjacent addresses at the same stack depth.
 """
 
 from __future__ import annotations
@@ -176,12 +172,10 @@ def _launch(
 
 
 def check_usable() -> None:
-    """Raise an exception when no CUDA device is present or the kernel does not compile.
+    """Check the device and compile the kernel before selecting this backend.
 
-    A small dummy raycast compiles the kernel here so a missing CUDA compiler
-    shows eagerly when the backend is selected, instead of the first ray batch.
-    The dummy arrays have the same types as real ones, so the real batches also
-    use the compiled kernel from the cache.
+    A small test batch uses the same array types as real calls, so later
+    batches can reuse the compiled kernel. Compilation errors surface here.
     """
     if cp.cuda.runtime.getDeviceCount() < 1:
         raise RuntimeError("no CUDA device is present")

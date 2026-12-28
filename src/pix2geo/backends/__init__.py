@@ -13,20 +13,21 @@ Backends
     Picks a backend for each call. Large batches go to CuPy when it is
     usable. Other batches go to Numba, then CuPy, then Python.
 
-Each backend lives in the module ``<name>_backend``, which has a function
-``trace_rays(terrain, orig, dirs, limits)`` and optionally
-``check_usable()``, which raises an exception when the backend cannot run.
-
-Many Python threads can use the backends at the same time. CuPy runs one ray
-batch at a time, and so does Numba with its ``workqueue`` threading layer.
+Backend selection
+-----------------
+An explicit request for an unavailable backend raises
+:class:`BackendUnavailableError`. Inspect its ``__cause__`` for the original
+exception. Automatic selection skips backends that fail to load.
 
 Set ``PIX2GEO_DISABLE_NUMBA=1`` or ``PIX2GEO_DISABLE_CUPY=1`` to hide a
 backend, for example to test the fallback.
 
-A backend that is requested by name and cannot run raises
-:class:`BackendUnavailableError`. Its ``__cause__`` is the original error,
-such as ``ImportError`` from a Numba that does not match NumPy. ``"auto"``
-never raises it.
+Implementation
+--------------
+Each ``<name>_backend`` module implements ``trace_rays(terrain, orig, dirs,
+limits)`` and may define ``check_usable()`` to raise on initialization
+failure. Threads can share backends. CuPy and Numba's workqueue layer
+process one batch at a time.
 """
 
 from __future__ import annotations
@@ -196,10 +197,10 @@ class CupyBackend(_ModuleBackend):
 
 
 class AutoBackend(Backend):
-    """Chooses a backend for each call from the batch size.
+    """Select a backend for each batch.
 
-    The check for CuPy runs only when a batch could use it, so small
-    batches never pay the CUDA start-up time.
+    Below ``gpu_min_rays``, try Numba first so small calls can avoid CUDA
+    initialization. If Numba is unavailable, try CuPy before Python.
     """
 
     name = "auto"
@@ -208,7 +209,7 @@ class AutoBackend(Backend):
         self.gpu_min_rays = int(gpu_min_rays)
 
     def select(self, n_rays: int) -> Backend:
-        """The backend that a batch of ``n_rays`` rays uses."""
+        """Return the preferred available backend for this batch size."""
         if n_rays >= self.gpu_min_rays and _load("cupy") is not None:
             return get_backend("cupy")
 
@@ -239,7 +240,7 @@ def available_backends() -> list[str]:
 
 
 def get_backend(name: BackendChoice | Backend = "auto") -> Backend:
-    """Make a backend from its name. A :class:`Backend` passes through."""
+    """Look up a backend by name or return an existing instance unchanged."""
     if isinstance(name, Backend):
         return name
 

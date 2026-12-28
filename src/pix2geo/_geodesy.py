@@ -58,11 +58,12 @@ def polar_plane_inverse(p1: ArrayLike, p2: ArrayLike, pole: int) -> tuple[FloatA
 
 
 def geodetic_to_ecef(lat: ArrayLike, lon: ArrayLike, alt: ArrayLike) -> FloatArray:
-    """WGS84 latitude, longitude (degrees) and height (m) to ECEF, shape ``(..., 3)``.
+    """Convert WGS84 latitude, longitude (degrees), and height (meters) to ECEF.
 
-    The inputs broadcast against each other. Each angle needs one tan call and
-    no sin or cos call: with t = tan(angle / 2), 1 + cos = 2 / (1 + t^2) and
-    sin = t (1 + cos). The error is below 1e-8 m.
+    Inputs broadcast to a common shape. The output adds a final axis of
+    length three. The half-angle identities use one tangent per angle.
+    With ``t = tan(angle / 2)``, compute ``1 + cos = 2 / (1 + t^2)`` and
+    ``sin = t (1 + cos)``. The measured error is below 1e-8 m.
     """
     # One point is faster with Python floats than with NumPy calls. Infinite
     # angles go to the NumPy steps, because math.tan rejects them.
@@ -109,7 +110,7 @@ def geodetic_to_ecef(lat: ArrayLike, lon: ArrayLike, alt: ArrayLike) -> FloatArr
     n += h
     np.multiply(n, sl, out=out[..., 2])
 
-    # The sine and cosine of the longitude, in the arrays of the latitude.
+    # Reuse the latitude buffers for the sine and cosine of longitude.
     # Then x = r cos(lon) and y = r sin(lon).
     so = np.multiply(lon, _HALF_DEGREE, out=sl)
     np.tan(so, out=so)

@@ -1,14 +1,15 @@
-"""pix2geo: camera pixel to geographic coordinate on a terrain model.
+"""Find the point on a terrain model that a camera pixel sees.
 
 Example
 -------
->>> from pix2geo import CameraIntrinsics, CameraPose, Terrain, Geolocator
+>>> from pix2geo import CameraIntrinsics, CameraPose, Geolocator, Terrain
 >>> cam = CameraIntrinsics.from_fov(1920, 1080, hfov=60)
 >>> pose = CameraPose.from_euler(46.85, -121.76, 4500.0, yaw=45, pitch=-30, roll=0)
->>> terrain = Terrain.from_file("dem.tif", geoid="egm96")       # doctest: +SKIP
->>> geo = Geolocator(terrain, backend="auto")                    # doctest: +SKIP
->>> res = geo.pixel_to_geo(cam, pose, (960, 540))                # doctest: +SKIP
->>> float(res.lat), float(res.lon), float(res.alt)               # doctest: +SKIP
+>>> terrain = Terrain.from_file("dem.tif", geoid="egm96")  # doctest: +SKIP
+>>> geo = Geolocator(terrain)                              # doctest: +SKIP
+>>> res = geo.pixel_to_geo(cam, pose, (960, 540))          # doctest: +SKIP
+>>> if res.hit:                                            # doctest: +SKIP
+...     print(float(res.lat), float(res.lon), float(res.alt))
 """
 
 from ._geodesy import ray_ellipsoid_intersection

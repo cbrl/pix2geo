@@ -64,7 +64,7 @@ def test_height_at_matches_posts(hills_terrain):
 
 
 def rough_terrain(kind, n=60):
-    """Random posts, so each cell has other slopes than its neighbors."""
+    """Vary the posts randomly so neighboring cells have different slopes."""
     h = np.random.default_rng(5).uniform(1000.0, 1040.0, (n, n)).astype(np.float32)
     if kind == "wgs84":
         return Terrain.from_array(h, hills()[1])

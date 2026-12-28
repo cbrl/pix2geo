@@ -1,7 +1,7 @@
-"""Python backend. Runs the shared kernel without compilation.
+"""Run the shared kernel in plain Python.
 
-This backend is always available. It is slow, so use it for a few rays or
-as a reference for the compiled backends.
+This backend is always available. Use it for small batches or to check
+the results of the compiled backends.
 """
 
 from __future__ import annotations

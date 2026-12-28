@@ -70,10 +70,9 @@ def test_flat_terrain_matches_ellipsoid(backend_name):
 
 @pytest.mark.parametrize("pitch", [-1.5, -5])
 def test_long_segments_follow_the_earth_curvature(backend_name, pitch):
-    # The terrain is the WGS84 ellipsoid, so the ray / ellipsoid intersection is
-    # exact. In the middle of a 2 km segment, a straight line between the heights
-    # of its ends is 8 cm too high. Here, this gives range errors of up to 24 cm.
-    # One high post makes the height band deep, so the segments are long.
+    # The ellipsoid gives an exact reference. One high post forces long segments.
+    # Linear height interpolation overshoots by 8 cm halfway along a 2 km
+    # segment, enough to shift the range by up to 24 cm.
     n, res = 700, 1.0 / 3600
     h = np.zeros((n, n), np.float32)
     h[0, 0] = 1000.0
@@ -233,7 +232,7 @@ def test_ecef_and_alt_msl_are_computed_on_request():
     res = geo.pixel_to_geo(CAM, pose, uv)
     assert 0 < res.hit.sum() < res.hit.size
 
-    # Nothing is computed before the first access, also not for a selection.
+    # Slicing should leave both cached properties unevaluated.
     part = res[1:, ::2]
     assert geoid.calls == 0
     assert not {"ecef", "alt_msl"} & (vars(res).keys() | vars(part).keys())

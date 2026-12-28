@@ -1,4 +1,4 @@
-"""Open the interactive explorer from Python, with a camera that has lens distortion.
+"""Open the interactive explorer with a camera that has barrel distortion.
 
 Run with your own DEM::
 

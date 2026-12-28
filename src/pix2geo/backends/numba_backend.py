@@ -1,8 +1,7 @@
-"""Numba backend. Compiles the shared kernel to parallel machine code.
+"""Compile the shared ray tracer for parallel execution on the CPU.
 
-Importing this module raises ``ImportError`` when Numba is not installed.
-The compiled code is cached on disk, so only the first run pays the
-compile time.
+This module requires Numba. Its disk cache lets later runs reuse
+compiled code.
 """
 
 from __future__ import annotations
@@ -37,11 +36,11 @@ _LOCK = threading.Lock()
 
 
 def _kernel_lock() -> AbstractContextManager[Any]:
-    """The lock to hold during a kernel call, if needed.
+    """Serialize kernel calls when Numba uses its workqueue threading layer.
 
-    Numba's "workqueue" threading layer stops the whole process when two threads
-    run parallel kernels at the same time. Numba uses it on systems without TBB
-    and OpenMP. The other layers permit this.
+    Without TBB or OpenMP, Numba can fall back to workqueue. Overlapping
+    parallel calls on that layer can abort the process. This lock covers
+    only calls through pix2geo.
     """
     # Numba chooses the layer in the first parallel call. Before that, it can be
     # any of them.
