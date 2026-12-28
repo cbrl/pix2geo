@@ -35,7 +35,7 @@ version = { attr = "pix2geo.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-# The page of the interactive explorer.
+# Include the explorer's HTML, stylesheets, and scripts in the wheel.
 "pix2geo.explorer" = ["static/*"]
 
 [tool.pytest.ini_options]
