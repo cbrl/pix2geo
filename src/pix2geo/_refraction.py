@@ -104,7 +104,7 @@ def _turn_rate(p: FloatArray, d: FloatArray, k: float) -> FloatArray:
     zn = z * (1.0 + WGS84_EP2)
     inv = 1.0 / np.sqrt(q + zn * zn)
     up = np.stack([x * inv, y * inv, zn * inv], axis=-1)
-    along = np.einsum("ij,ij->i", up, d)
+    along = np.vecdot(up, d)
 
     return rate[:, None] * (along[:, None] * d - up)
 
@@ -124,7 +124,7 @@ def aim_rays(
 	# is at least 10 times smaller, which is 1 mm at 100 km.
     start = vec / np.linalg.norm(vec, axis=1, keepdims=True)
     for _ in range(passes):
-        t = np.einsum("ij,ij->i", vec, start)
+        t = np.vecdot(vec, start)
         offset, turn = bend_rays(o, start, t, k, steps)
         last = start
         start = vec - offset
@@ -147,7 +147,7 @@ def bent_ray_ellipsoid_intersection(
     # Start at the hit of the straight ray. A straight ray that passes above the
     # ellipsoid starts at its lowest point, because the bend can still bring it down.
     near, _ = ray_ellipsoid_intersection(o, d, height)
-    lowest = -np.einsum("ij,ij->i", np.broadcast_to(o, d.shape), d)
+    lowest = -np.vecdot(np.broadcast_to(o, d.shape), d)
     t = np.where(np.isnan(near), lowest, near)
     t[~(t > 0)] = np.nan
     points = np.full(d.shape, np.nan)
@@ -161,7 +161,7 @@ def bent_ray_ellipsoid_intersection(
         offset, turn = bend_rays(o, d, t[todo], k)
         p, along = o + t[todo, None] * d + offset, d + turn
         near, _ = ray_ellipsoid_intersection(p, along, height)
-        lowest = -np.einsum("ij,ij->i", p, along)
+        lowest = -np.vecdot(p, along)
         t[todo] += np.where(np.isnan(near), lowest, near)
     t[todo[np.isnan(near)]] = np.nan
     points[todo] = p + near[:, None] * along

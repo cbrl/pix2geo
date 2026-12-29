@@ -523,7 +523,7 @@ def test_hit_geometry_on_flat_terrain():
     # The angle of the ray below the horizontal at the hit, with the axes of PROJ.
     rays = pose.rays_to_ecef(CAM.pixel_to_ray(px[..., 0], px[..., 1]))[res.hit]
     up = [enu_axes_reference(*p)[2] for p in zip(res.lat[res.hit], res.lon[res.hit])]
-    angle = np.arcsin(-np.einsum("ij,ij->i", rays, up))
+    angle = np.arcsin(-np.vecdot(rays, up))
     np.testing.assert_allclose(q.normal[res.hit], [[0.0, 0.0, 1.0]] * res.hit.sum(), atol=1e-9)
     np.testing.assert_allclose(q.slope[res.hit], 0.0, atol=1e-5)
     np.testing.assert_allclose(q.grazing[res.hit], np.degrees(angle), rtol=1e-6)
@@ -555,7 +555,7 @@ def test_sensitivity_predicts_the_move_of_the_hits(backend_name):
     assert same.sum() > 200
     up = np.array([enu_axes_reference(*p)[2] for p in zip(res.lat[same], res.lon[same])])
     move = move[same]
-    move = np.linalg.norm(move - np.einsum("ij,ij->i", move, up)[:, None] * up, axis=-1)
+    move = np.linalg.norm(move - np.vecdot(move, up)[:, None] * up, axis=-1)
 
     # The cells are not planes. The CuPy backend has a height noise of about 0.1 mm,
     # which is 3 % of dh.

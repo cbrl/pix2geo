@@ -62,7 +62,7 @@ def _camera_rays(camera: CameraModel, u: FloatArray, v: FloatArray) -> FloatArra
     # to identify a camera that doesn't normalize them. NaN means "no ray", and
     # it compares False.
     sample = rays.reshape(-1, 3)[:: 1 + rays.size // 3000]
-    if np.any(np.abs(np.einsum("ij,ij->i", sample, sample) - 1.0) > 1e-6):
+    if np.any(np.abs(np.vecdot(sample, sample) - 1.0) > 1e-6):
         raise ValueError("pixel_to_ray must give unit vectors")
 
     return rays
@@ -395,7 +395,7 @@ class Geolocator:
             vec_in = vec.reshape(-1, 3)[idx]
             sight_in = sight.reshape(-1, 3)[idx]
             sight_in = sight_in / np.linalg.norm(sight_in, axis=-1, keepdims=True)
-            dist = np.einsum("ij,ij->i", vec_in, sight_in)
+            dist = np.vecdot(vec_in, sight_in)
             t_stop = self._trace(cam.reshape(1, 3), sight_in, dist)[0]
             blocked = np.zeros(np.shape(visible), dtype=bool)
             flat = blocked.reshape(-1)
@@ -459,7 +459,7 @@ class Geolocator:
         # horizontal part of that. At a cell border, a small error of the hit can put
         # it on the next cell, which can face away from the ray.
         up = normal[:, 2]
-        sin_grazing = -np.einsum("ij,ij->i", ray, normal)
+        sin_grazing = -np.vecdot(ray, normal)
         with np.errstate(divide="ignore", invalid="ignore"):
             move = np.hypot(ray[:, 0], ray[:, 1]) * up / sin_grazing
         move[~(sin_grazing > 1e-6)] = np.nan
