@@ -78,7 +78,7 @@ LevelShapes = NDArray[np.int64]
 #: :func:`~pix2geo.backends._kernel.make_grid_params`.
 GridParams = NDArray[np.float64]
 
-#: The ray clip settings of one batch, shape ``(N_LIMITS,)``. See
+#: Batch clip settings, optionally followed by one target distance per ray. See
 #: :func:`~pix2geo.backends._kernel.make_ray_limits`.
 RayLimits = NDArray[np.float64]
 

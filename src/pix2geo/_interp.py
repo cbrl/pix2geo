@@ -138,6 +138,29 @@ def upsample_bilinear(
     return tmp[r0, :] * (1 - wr_col) + tmp[r1, :] * wr_col
 
 
+def _resample_weights(pos: FloatArray, n: int) -> tuple[IntArray, IntArray, NDArray[np.float32]]:
+    """Return the two neighboring posts of each position and the second post's weight."""
+    k = np.clip(np.floor(pos), 0, max(n - 2, 0)).astype(np.int64)
+    w = pos - k if n > 1 else np.zeros(len(pos))
+
+    # A position on a post uses only that post. Then a NaN neighbor has no
+    # effect. The tolerance covers the round-off of the raster transforms.
+    w = np.where(np.abs(w - np.round(w)) < 1e-4, np.round(w), w)
+    first = k + (w == 1.0)
+    second = np.minimum(k + (w != 0.0), n - 1)
+    w[(pos < -0.5 - 1e-4) | (pos > n - 0.5 + 1e-4)] = np.nan
+
+    return first, second, w.astype(np.float32)
+
+
+def resample_max(grid: NDArray[np.int32], rows: FloatArray, cols: FloatArray) -> NDArray[np.int32]:
+    """Maximum over just the posts contributing to each bilinear sample."""
+    r0, r1, _ = _resample_weights(rows, grid.shape[0])
+    c0, c1, _ = _resample_weights(cols, grid.shape[1])
+    tmp = np.maximum(grid[:, c0], grid[:, c1])
+    return np.maximum(tmp[r0], tmp[r1])
+
+
 def resample_bilinear(grid: NDArray[np.float32], rows: ArrayLike, cols: ArrayLike) -> NDArray:
     """Bilinear interpolation of ``grid`` at each pair of a row and a column position.
 
@@ -148,22 +171,8 @@ def resample_bilinear(grid: NDArray[np.float32], rows: ArrayLike, cols: ArrayLik
     another post.
     """
 
-    def weights(pos: FloatArray, n: int) -> tuple[IntArray, IntArray, NDArray[np.float32]]:
-        # The two neighbor posts of each position, and the weight of the second.
-        k = np.clip(np.floor(pos), 0, max(n - 2, 0)).astype(np.int64)
-        w = pos - k if n > 1 else np.zeros(len(pos))
-
-        # A position on a post uses only that post. Then a NaN neighbor has no
-        # effect. The tolerance covers the round-off of the raster transforms.
-        w = np.where(np.abs(w - np.round(w)) < 1e-4, np.round(w), w)
-        first = k + (w == 1.0)
-        second = np.minimum(k + (w != 0.0), n - 1)
-        w[(pos < -0.5 - 1e-4) | (pos > n - 0.5 + 1e-4)] = np.nan
-
-        return first, second, w.astype(np.float32)
-
-    r0, r1, wr = weights(np.asarray(rows, float), grid.shape[0])
-    c0, c1, wc = weights(np.asarray(cols, float), grid.shape[1])
+    r0, r1, wr = _resample_weights(np.asarray(rows, float), grid.shape[0])
+    c0, c1, wc = _resample_weights(np.asarray(cols, float), grid.shape[1])
 
     # Interpolate along the columns first, then along the rows.
     tmp = grid[:, c0] * (1 - wc) + grid[:, c1] * wc

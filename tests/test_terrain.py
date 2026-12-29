@@ -162,6 +162,20 @@ def test_nodata_and_fill(tmp_path):
     assert np.isfinite(t3.heights).all()
 
 
+def test_interpolation_requires_a_donor():
+    h = np.full((10, 10), np.nan, np.float32)
+    tr = Affine(0.01, 0, 0, 0, -0.01, 1)
+    with pytest.raises(ValueError, match="no valid data"):
+        Terrain.from_array(h, tr, fill_nodata="interpolate")
+    assert Terrain.from_array(h, tr, fill_nodata=0).h_max == 0
+
+    h[-1, -1] = 500
+    t = Terrain.from_array(h, tr, fill_nodata="interpolate")
+    assert t.h_min == t.h_max == 500
+    assert t.heights[-1, -2] == 500
+    assert np.isnan(t.heights[0, 0])
+
+
 def test_from_files_mosaic(tmp_path):
     h, tr = hills(rows=200, cols=300)
     left = write_geotiff(tmp_path / "a.tif", h[:, :150].copy(), tr)
@@ -261,6 +275,8 @@ def test_from_files_bounds_do_not_move_the_posts(tmp_path, fraction):
     e, s = tr * (200 + fraction, 150 + fraction)
     one = Terrain.from_file(whole, bounds=(w, s, e, n))
     t = Terrain.from_files([left, right], bounds=(w, s, e, n))
+    if fraction == 0.0:
+        np.testing.assert_array_equal(t.heights, h[49:151, 99:201])
     assert t.transform.almost_equals(one.transform, 1e-9)
     np.testing.assert_array_equal(t.heights, one.heights)
     with pytest.raises(ValueError, match="overlap"):
@@ -276,7 +292,7 @@ def slope_tile(path, west, south, cols, lon_width=0.1, rows=360):
     return write_geotiff(path, h, Affine(dx, 0, west, 0, -dy, south + 0.1))
 
 
-@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0)])
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 0, 2)])
 def test_from_files_with_different_spacings(tmp_path, order):
     # Like Copernicus and DTED tiles at 50 degrees: the northern tiles have a
     # larger longitude spacing. The mosaic of a plane must be the same plane.
@@ -291,6 +307,44 @@ def test_from_files_with_different_spacings(tmp_path, order):
     lon, lat = rng.uniform(10.001, 10.199, 5000), rng.uniform(49.901, 50.099, 5000)
     expected = 36000 * (lon - 10) + 5000 * (lat - 50)
     np.testing.assert_allclose(t.height_at(lat, lon), expected, rtol=0, atol=0.01)
+
+
+def test_mosaic_preserves_source_order(tmp_path):
+    tr = Affine(0.01, 0, 0, 0, -0.01, 1)
+    h = np.full((10, 10), 100, np.float32)
+    h[3:7, 3:7] = np.nan
+    first = write_geotiff(tmp_path / "first.tif", h, tr)
+    coarse = np.full((5, 5), 200, np.float32)
+    second = write_geotiff(tmp_path / "second.tif", coarse, tr * Affine.scale(2))
+    third = write_geotiff(tmp_path / "third.tif", np.full_like(h, 300), tr)
+    t = Terrain.from_files([first, second, third])
+    np.testing.assert_array_equal(t.heights, np.where(np.isnan(h), 200, h))
+    assert Terrain.from_files([first, third, second]).heights[5, 5] == 300
+
+
+def test_mosaic_resampled_priority_uses_only_required_posts(tmp_path):
+    # The first coarse tile has a hole. The fine tile must win anywhere
+    # interpolation would need even one post from the last coarse tile.
+    tr = Affine(0.01, 0, 0, 0, -0.01, 1)
+    h = np.full((5, 5), 100, np.float32)
+    h[2, 2] = np.nan
+    first = write_geotiff(tmp_path / "a.tif", h, tr * Affine.scale(3))
+    fine = write_geotiff(tmp_path / "b.tif", np.full((15, 15), 200, np.float32), tr)
+    last = write_geotiff(tmp_path / "c.tif", np.full_like(h, 300), tr * Affine.scale(3))
+    expected = Terrain.from_files([first, fine])
+    actual = Terrain.from_files([first, fine, last])
+    np.testing.assert_array_equal(actual.heights, expected.heights)
+    assert actual.heights[7, 4] == 100  # exact post next to the hole
+    assert actual.heights[7, 5] == 200  # interpolation would touch the hole
+
+
+def test_mosaic_skips_nonfinite_posts(tmp_path):
+    tr = Affine(0.01, 0, 0, 0, -0.01, 1)
+    h = np.array([[100, np.inf], [-np.inf, np.nan]], np.float32)
+    first = write_geotiff(tmp_path / "first.tif", h, tr)
+    second = write_geotiff(tmp_path / "second.tif", np.full_like(h, 200), tr)
+    t = Terrain.from_files([first, second])
+    np.testing.assert_array_equal(t.heights, [[100, 200], [200, 200]])
 
 
 def test_from_files_resampling_keeps_holes(tmp_path):

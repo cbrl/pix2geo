@@ -13,7 +13,7 @@ import numpy as np
 from affine import Affine
 from numpy.typing import DTypeLike, NDArray
 
-from ._interp import resample_bilinear
+from ._interp import resample_bilinear, resample_max
 from ._typing import Bounds, CRSLike, RasterSource
 
 if TYPE_CHECKING:
@@ -51,6 +51,13 @@ def wgs84_bounds_to_crs(bounds: Sequence[float], crs: CRSLike, margin: float = 0
     )
 
 
+def _pixel_span(start: float, stop: float, lo: int, hi: int, pad: int) -> tuple[int, int]:
+    """Round a fractional pixel interval outward, pad it and clip it to the grid."""
+    # Inverting the transform can put an exact pixel edge just across the
+    # integer boundary. Use the same rounding for single files and mosaics.
+    return max(math.floor(start + 1e-8) - pad, lo), min(math.ceil(stop - 1e-8) + pad, hi)
+
+
 def padded_window(ds: DatasetReader, bounds: Sequence[float], pad: int) -> Window:
     """The window of ``ds`` that covers ``bounds``, grown by ``pad`` pixels.
 
@@ -61,11 +68,8 @@ def padded_window(ds: DatasetReader, bounds: Sequence[float], pad: int) -> Windo
 
     win = from_bounds(*bounds, transform=ds.transform)
 
-    # Round the fractional window out to whole pixels, grow it, and clip it to the raster.
-    c0 = max(math.floor(win.col_off) - pad, 0)
-    r0 = max(math.floor(win.row_off) - pad, 0)
-    c1 = min(math.ceil(win.col_off + win.width) + pad, ds.width)
-    r1 = min(math.ceil(win.row_off + win.height) + pad, ds.height)
+    c0, c1 = _pixel_span(win.col_off, win.col_off + win.width, 0, ds.width, pad)
+    r0, r1 = _pixel_span(win.row_off, win.row_off + win.height, 0, ds.height, pad)
 
     return Window(c0, r0, max(c1 - c0, 0), max(r1 - r0, 0))
 
@@ -85,6 +89,7 @@ def read_band(
     if scale not in (None, 1.0) or offset not in (None, 0.0):
         data = (data * (scale or 1.0) + (offset or 0.0)).astype(dtype, copy=False)
 
+    data[~np.isfinite(data)] = np.nan
     return data
 
 
@@ -126,6 +131,7 @@ class _Tile(NamedTuple):
     ds: DatasetReader
     x: _Axis
     y: _Axis
+    order: int
 
 
 def read_mosaic(
@@ -146,14 +152,14 @@ def read_mosaic(
     # Collect the rasters that share a grid. Their mosaic is continuous, so the
     # interpolation below has no seams between them.
     groups: list[list[_Tile]] = []
-    for ds in datasets:
+    for order, ds in enumerate(datasets):
         t = ds.transform
         if t.b != 0 or t.d != 0 or t.a <= 0 or t.e >= 0:
             raise ValueError(
                 f"{ds.name} is not a north-up raster, so it cannot be in a mosaic. "
                 "Open it as a rasterio WarpedVRT first."
             )
-        tile = _Tile(ds, _Axis(t.c, t.a, ds.width), _Axis(t.f, t.e, ds.height))
+        tile = _Tile(ds, _Axis(t.c, t.a, ds.width), _Axis(t.f, t.e, ds.height), order)
         for group in groups:
             if group[0].x.aligned(tile.x) and group[0].y.aligned(tile.y):
                 group.append(tile)
@@ -169,20 +175,28 @@ def read_mosaic(
     r0, r1 = _union([y.span(tile.y) for tile in tiles])
     if bounds is not None:
         left, bottom, right, top = bounds
-        c0 = max(math.floor(x.position(left)) - 1, c0)
-        c1 = min(math.ceil(x.position(right)) + 1, c1)
-        r0 = max(math.floor(y.position(top)) - 1, r0)
-        r1 = min(math.ceil(y.position(bottom)) + 1, r1)
+        c0, c1 = _pixel_span(x.position(left), x.position(right), c0, c1, pad=1)
+        r0, r1 = _pixel_span(y.position(top), y.position(bottom), r0, r1, pad=1)
     if c1 - c0 < 2 or r1 - r0 < 2:
         raise ValueError("the bounds do not overlap the rasters")
 
+    # Grids can interleave in input order (A, B, A). In that case track
+    # which source first supplied each valid elevation across all grids.
+    interleaved = any(tile.order != i for i, tile in enumerate(tiles))
+    best = np.full((r1 - r0, c1 - c0), len(tiles), dtype=np.int32) if interleaved else None
     out = None
     for group in groups:
-        layer = _read_group(group, band, x, y, (c0, c1), (r0, r1))
+        layer, priority = _read_group(group, band, x, y, (c0, c1), (r0, r1))
         if out is None:
             out = layer
-        else:
+            if best is not None:
+                np.copyto(best, priority, where=np.isfinite(layer))
+        elif best is None:
             np.copyto(out, layer, where=np.isnan(out))
+        else:
+            take = np.isfinite(layer) & (priority < best)
+            np.copyto(out, layer, where=take)
+            np.copyto(best, priority, where=take)
     assert out is not None
 
     corner = (x.origin + c0 * x.step, y.origin + r0 * y.step)
@@ -200,7 +214,7 @@ def _read_group(
     y: _Axis,
     cols: tuple[int, int],
     rows: tuple[int, int],
-) -> NDArray[np.float32]:
+) -> tuple[NDArray[np.float32], int | NDArray[np.int32]]:
     """The posts ``rows`` x ``cols`` of the grid ``(x, y)`` from rasters on one grid."""
     gx, gy = group[0].x, group[0].y
     if gx.aligned(x) and gy.aligned(y):
@@ -210,7 +224,7 @@ def _read_group(
     # The posts of the mosaic, as fractional post indices of the group.
     def positions(axis: _Axis, own: _Axis, span: tuple[int, int]) -> NDArray[np.float64]:
         first = own.position(axis.origin + (span[0] + 0.5) * axis.step) - 0.5
-        return first + np.arange(span[1] - span[0]) * (axis.step / own.step)
+        return first + np.arange(span[1] - span[0], dtype=np.float64) * (axis.step / own.step)
 
     px, py = positions(x, gx, cols), positions(y, gy, rows)
 
@@ -220,9 +234,13 @@ def _read_group(
     c0, c1 = max(math.floor(px[0]) - 1, c0), min(math.ceil(px[-1]) + 2, c1)
     r0, r1 = max(math.floor(py[0]) - 1, r0), min(math.ceil(py[-1]) + 2, r1)
     if c1 <= c0 or r1 <= r0:
-        return np.full((len(py), len(px)), np.nan, dtype=np.float32)
+        return np.full((len(py), len(px)), np.nan, dtype=np.float32), group[0].order
 
-    return resample_bilinear(_paste(group, band, (c0, c1), (r0, r1)), py - r0, px - c0)
+    data, priority = _paste(group, band, (c0, c1), (r0, r1))
+    if isinstance(priority, np.ndarray):
+        # A bilinear sample becomes available when the last required post arrives.
+        priority = resample_max(priority, py - r0, px - c0)
+    return resample_bilinear(data, py - r0, px - c0), priority
 
 
 def _paste(
@@ -230,11 +248,16 @@ def _paste(
     band: int,
     cols: tuple[int, int],
     rows: tuple[int, int],
-) -> NDArray[np.float32]:
-    """Read the requested block, taking the first valid elevation at each post."""
+) -> tuple[NDArray[np.float32], int | NDArray[np.int32]]:
+    """Return the first valid posts and their positions in source order."""
     from rasterio.windows import Window
 
     out = np.full((rows[1] - rows[0], cols[1] - cols[0]), np.nan, dtype=np.float32)
+    # A consecutive run of sources has the same priority relative to all
+    # other grids, so it needs only a single number.
+    priority: int | NDArray[np.int32] = group[0].order
+    if group[-1].order - group[0].order + 1 != len(group):
+        priority = np.full(out.shape, group[-1].order, dtype=np.int32)
     for tile in group:
         # The first pixel of the raster in the group grid, and the common area.
         tc = round(group[0].x.position(tile.x.origin))
@@ -245,10 +268,13 @@ def _paste(
             continue
 
         data = read_band(tile.ds, band, Window(c0 - tc, r0 - tr, c1 - c0, r1 - r0))
-        view = out[r0 - rows[0] : r1 - rows[0], c0 - cols[0] : c1 - cols[0]]
-        np.copyto(view, data, where=np.isnan(view))
+        region = np.s_[r0 - rows[0] : r1 - rows[0], c0 - cols[0] : c1 - cols[0]]
+        missing = np.isnan(out[region])
+        np.copyto(out[region], data, where=missing)
+        if isinstance(priority, np.ndarray):
+            np.copyto(priority[region], tile.order, where=missing)
 
-    return out
+    return out, priority
 
 
 def warn_if_msl_without_geoid(datasets: Iterable[DatasetReader], geoid: object) -> None:

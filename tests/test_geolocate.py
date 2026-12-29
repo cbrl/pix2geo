@@ -22,7 +22,6 @@ from conftest import (
 )
 from pix2geo import (
     CameraIntrinsics,
-    CameraModel,
     CameraPose,
     Geolocator,
     RayStatus,
@@ -144,7 +143,12 @@ def test_occlusion_casts_only_points_in_view(hills_terrain, monkeypatch):
     # Only the points in view need a ray.
     calls = []
     trace = geo._trace
-    monkeypatch.setattr(geo, "_trace", lambda o, d: calls.append(len(d)) or trace(o, d))
+
+    def record_trace(o, d, targets):
+        calls.append(len(d))
+        return trace(o, d, targets)
+
+    monkeypatch.setattr(geo, "_trace", record_trace)
     _, _, visible = geo.geo_to_pixel(CAM, pose, lat, lon, alt, check_occlusion=True)
     assert calls == [in_view.sum()]
     assert 0 < visible.sum() < in_view.sum()
@@ -389,6 +393,34 @@ def test_camera_on_the_surface(hills_terrain, backend_name):
     assert bool(res.hit) and float(res.range) == pytest.approx(0.0, abs=0.01)
 
 
+def test_occlusion_past_range_limit(backend_name):
+    h = np.zeros((21, 101), np.float32)
+    h[:, 60] = 100
+    ter = Terrain.from_array(h, Affine(0.0001, 0, -0.00105, 0, -0.0001, 0.00105))
+    pose = CameraPose.look_at(0, 0, 100, 0, 0.008, 0)
+    geo = Geolocator(ter, backend_name, max_range=100, batch_size=2)
+    assert geo.pixel_to_geo(CAM, pose, CENTER).status == RayStatus.MAX_RANGE
+    # Both ground points exceed the forward range limit. Only the far one is hidden.
+    _, _, seen = geo.geo_to_pixel(CAM, pose, 0, [0.004, 0.008, 0.004], 0, check_occlusion=True)
+    assert seen.tolist() == [True, False, True]
+
+
+@pytest.mark.parametrize("low", [0, -100])
+@pytest.mark.parametrize("refraction", [0.0, 0.17])
+def test_occlusion_below_height_band(backend_name, low, refraction):
+    # The first crossing is in a gap. The ray then passes 5 m below known
+    # terrain. Changing an unrelated corner must not change visibility.
+    h = np.zeros((21, 301), np.float32)
+    h[:, 55:120] = np.nan
+    h[0, 0] = low
+    ter = Terrain.from_array(h, Affine(0.001, 0, -0.0105, 0, -0.001, 0.0105))
+    pose = CameraPose.look_at(0, 0, 10, 0, 0.2, 0)
+    geo = Geolocator(ter, backend_name, refraction=refraction)
+    assert geo.pixel_to_geo(CAM, pose, CENTER).status == RayStatus.HOLE
+    _, _, seen = geo.geo_to_pixel(CAM, pose, 0, 0.2, 0, check_occlusion=True)
+    assert not seen
+
+
 def test_occlusion_through_a_hole(backend_name):
     # The line of sight goes below the surface in the hole, then below the DEM
     # north of it. It has no terrain hit, but it does not see the last point.
@@ -614,7 +646,7 @@ class Fisheye:
         x, y, z = np.moveaxis(rays, -1, 0)
         r, side = self.f * np.arctan2(np.hypot(x, y), z), np.arctan2(y, x)
         return r * np.cos(side) + (self.width - 1) / 2, r * np.sin(side) + (self.height - 1) / 2
-    
+
 
 def test_a_pixel_without_a_ray_is_invalid(backend_name):
     # The image circle of a full sphere touches the image edges, not the corners.

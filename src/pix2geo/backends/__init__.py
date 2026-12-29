@@ -113,6 +113,7 @@ class Backend:
         max_range: float | None = None,
         max_segment_length: float = 500.0,
         refraction: float = 0.0,
+        occlusion_distances: ArrayLike | None = None,
     ) -> FloatArray:
         """Find the first terrain hit on each ray.
 
@@ -122,6 +123,10 @@ class Backend:
         clips each ray to the height band of the terrain, to a sphere around
         the terrain, and to ``max_range``. It cuts the rest into equal segments
         of at most ``max_segment_length`` meters.
+
+        For visibility checks, supply one finite ``occlusion_distances`` value
+        per ray. Each distance replaces the range limit and allows tracing below
+        the height band to detect reentry into mapped terrain.
 
         With a coefficient ``refraction`` above zero, the air bends the ray down from
         this straight line. ``t`` is then the distance along the straight line. See
@@ -136,11 +141,18 @@ class Backend:
           of the hit point. NaN without a hit.
         * Row 4: the :class:`~pix2geo.status.RayStatus` value.
         """
+        directions = np.ascontiguousarray(dirs, dtype=np.float64)
+        limits = make_ray_limits(terrain, max_range, max_segment_length, refraction)
+        if occlusion_distances is not None:
+            targets = np.asarray(occlusion_distances, dtype=np.float64)
+            if targets.shape != (len(directions),) or not np.isfinite(targets).all():
+                raise ValueError("expected one finite occlusion distance per ray")
+            limits = np.concatenate((limits, targets))
         return self._trace_rays(
             terrain,
             np.ascontiguousarray(orig, dtype=np.float64),
-            np.ascontiguousarray(dirs, dtype=np.float64),
-            make_ray_limits(terrain, max_range, max_segment_length, refraction),
+            directions,
+            limits,
         )
 
     def _trace_rays(

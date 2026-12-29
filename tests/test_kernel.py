@@ -240,7 +240,9 @@ def test_rays_are_clipped_to_the_terrain(lat, alt, pitch, yaw, expected):
     _, radius = ter.bounding_sphere()
     if alt < 500.0:
         radius += 60e3
-    assert calls["ecef_to_grid"] <= 2 * radius / 500 + 2
+    assert calls["ecef_to_table"] <= 2 * radius / 500 + 2
+    if lat == LAT0 and alt == 900.0:
+        assert calls["ecef_to_table"] > 0
 
 
 def test_numba_cache_works_in_a_new_process(tmp_path):
@@ -378,7 +380,7 @@ def test_kernel_ellipsoid_hits_match_numpy():
         near, far = ray_ellipsoid_intersection(o, d, h)
         assert 0 < np.isnan(near).mean() < 1
         for i in range(n):
-            kn, kf = kernels.ellipsoid_hits(*o[i], *d[i], WGS84_A + h, WGS84_B + h)
+            kn, kf = kernels.ellipsoid_hits(*o[i], *d[i], WGS84_A + h, WGS84_B + h, 0.0)
             assert kn == pytest.approx(near[i], rel=1e-9, abs=1e-6, nan_ok=True)
             assert kf == pytest.approx(far[i], rel=1e-9, abs=1e-6, nan_ok=True)
 

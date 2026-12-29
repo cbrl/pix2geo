@@ -77,7 +77,8 @@ class Terrain:
     fill_nodata:
         ``None`` keeps holes. A number fills holes with that height (in the
         source vertical datum). ``"interpolate"`` fills holes with
-        :func:`rasterio.fill.fillnodata`.
+        :func:`rasterio.fill.fillnodata`. Posts outside the search radius
+        remain missing. Interpolation requires at least one valid post.
     geoid_max_grid:
         Maximum number of geoid samples per axis. Interpolating between
         samples reduces the cost of loading large rasters.
@@ -246,6 +247,7 @@ class Terrain:
         Pass paths or open datasets as in :meth:`from_file`. Aligned tiles
         copy directly into the mosaic. If resolutions differ, the loader uses
         the finest spacing and resamples coarser tiles by bilinear interpolation.
+        Where sources overlap, the first valid elevation in input order wins.
         """
         sources = list(sources)
         if not sources:
@@ -611,9 +613,12 @@ def _fill_nodata(h: HeightGrid, fill: float | str) -> HeightGrid:
 
     from rasterio.fill import fillnodata
 
-    # fillnodata reads the holes from the mask (0 = hole), so their values have no effect.
+    if holes.all():
+        raise ValueError("the elevation model has no valid data to interpolate")
+
+    # Rasterio leaves the input value where it finds no donor. Keep NaN there.
     filled = fillnodata(
-        np.nan_to_num(h, nan=0.0),
+        h,
         mask=(~holes).astype(np.uint8),
         max_search_distance=max(h.shape),
     )

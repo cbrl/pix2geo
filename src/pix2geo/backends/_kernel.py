@@ -22,7 +22,7 @@ Algorithm
    latitude to column and row. Interpolate both linearly within the segment.
    A parabola approximates ellipsoidal height as Earth curves away.
 3. **Search the quadtree.** Start at the finest level where the segment
-   fits in a block of at most 2 × 2 nodes. Visit nodes depth first,
+   fits in a block of at most 2 x 2 nodes. Visit nodes depth first,
    nearest first.
 
    a. Clip the segment to the node's footprint with a slab test.
@@ -196,7 +196,7 @@ L_SEGMENT = 3
 L_CENTER = 4
 L_RADIUS = 7
 L_BEND = 8
-N_LIMITS = 9
+N_LIMITS = 9  # For occlusion only, limits[N_LIMITS + r] holds the distance to target r.
 
 #: Variables that start with this value are float64 on the GPU. A literal is not.
 ZERO: float = np.float64(0.0)
@@ -807,6 +807,7 @@ def clip_ray(
     limits: RayLimits,
     bend: float,
     t_air: float,
+    t_max: float,
 ) -> tuple[float, float, float]:
     # Clip to the elevation band, bounding sphere, and range limit.
     # The interval is empty unless t1 > t0. Return the endpoint before
@@ -837,10 +838,17 @@ def clip_ray(
     # End where the ray leaves the top ellipsoid, or earlier where it enters
     # the bottom ellipsoid in front of the camera. NaN (a miss) compares False.
     t1 = top_out
-    if bottom_in > 0.0 and bottom_in < t1:
+    if t_max < t1:
+        t1 = t_max
+
+    # A sightline can cross the bottom in a hole or outside the map and
+    # later enter a valid cell underground. The sphere encloses only the
+    # height band. Neither bound is safe below it.
+    if limits.shape[0] > N_LIMITS:
+        if bend > 0.0 or (bottom_in < t1 and bottom_out > t0):
+            return t0, t1, t1
+    elif bottom_in > 0.0 and bottom_in < t1:
         t1 = bottom_in
-    if limits[L_T_MAX] < t1:
-        t1 = limits[L_T_MAX]
 
     if not t1 > t0:
         return t0, t1, t1
@@ -970,6 +978,7 @@ def trace_one(
     lut_x: GridLut,
     lut_y: GridLut,
     limits: RayLimits,
+    t_max: float,
     ox: float,
     oy: float,
     oz: float,
@@ -1012,13 +1021,13 @@ def trace_one(
 
     # Clip the ray to the space of the terrain. Cut the rest into the fewest
     # equal segments that are each at most limits[L_SEGMENT] long.
-    t_start, t_end, t_band = clip_ray(ox, oy, oz, dx, dy, dz, params, limits, bend, t_air)
+    t_start, t_end, t_band = clip_ray(ox, oy, oz, dx, dy, dz, params, limits, bend, t_air, t_max)
     if not t_end > t_start:
         # The ray reaches the elevation band outside the raster.
         if t_end < t_band:
             return math.nan, S_OUTSIDE, ex, ey, ez
         # The range limit or the ray's altitude keeps it above the band.
-        if t_end == limits[L_T_MAX]:
+        if t_end == t_max:
             return math.nan, S_MAX_RANGE, ex, ey, ez
         return math.nan, S_SKY, ex, ey, ez
     nseg = int((t_end - t_start) / limits[L_SEGMENT]) + 1
@@ -1068,8 +1077,8 @@ def trace_one(
         bx, by = table_to_grid(bu, bv, params, lut_x, lut_y)
 
         # The walk goes from the point p to the point q. This is either the full
-		# segment, or the part inside the lookup tables when the end lies outside
-		# them (NaN).
+        # segment, or the part inside the lookup tables when the end lies outside
+        # them (NaN).
         tp, px, py, pz = ta, ax, ay, az
         tq, qx, qy, qz = tb, bx, by, bz
         if not (math.isfinite(ax + ay) and math.isfinite(bx + by)):
@@ -1133,7 +1142,7 @@ def trace_one(
     # leaving the raster. NaN coordinates also fail the bounds check.
     if t_end < t_band or not (ax >= 0.0 and ax <= cols and ay >= 0.0 and ay <= rows):
         return math.nan, S_OUTSIDE, ex, ey, ez
-    if t_end == limits[L_T_MAX]:
+    if t_end == t_max:
         return math.nan, S_MAX_RANGE, ex, ey, ez
     if az > 0.5 * (limits[L_H_MIN] + limits[L_H_MAX]):
         return math.nan, S_SKY, ex, ey, ez
@@ -1170,8 +1179,11 @@ def trace_ray(
     dx = dirs[r, 0]
     dy = dirs[r, 1]
     dz = dirs[r, 2]
+    t_max = limits[L_T_MAX]
+    if limits.shape[0] > N_LIMITS:
+        t_max = limits[N_LIMITS + r]
     t, state, ex, ey, ez = trace_one(
-        hgt, pyr, offs, shp, params, lut_x, lut_y, limits, ox, oy, oz, dx, dy, dz, stack
+        hgt, pyr, offs, shp, params, lut_x, lut_y, limits, t_max, ox, oy, oz, dx, dy, dz, stack
     )
 
     # The geodetic coordinates of the hit point.

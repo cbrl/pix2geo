@@ -86,6 +86,11 @@ that gives you coordinates, `hit` stays false and `status` explains the miss.
 If the ray enters mapped terrain below the surface, there's no way to tell
 where it first crossed the ground.
 
+`max_range` limits the terrain search for forward casts. With
+`geo_to_pixel(..., check_occlusion=True)`, each point's distance sets the
+limit instead. A sightline that reenters mapped terrain below the surface
+before reaching the point is blocked, even if it crossed a gap.
+
 ## Set up the camera
 
 Pixel coordinates follow OpenCV conventions. The column `u` increases to the
@@ -164,6 +169,8 @@ elevation once. It warns if you load MSL heights from DTED without a geoid.
 system (CRS). Use a rasterio `WarpedVRT` to reproject other tiles first.
 The loader copies aligned samples directly. If the resolutions differ, it
 uses the finest spacing and resamples coarser tiles with bilinear interpolation.
+At overlaps, the first valid elevation in input order wins. A resampled value
+is available once all the posts it needs have been supplied.
 
 ### Handle missing elevations
 
@@ -174,7 +181,9 @@ arrays or raster files, and values matching `nodata`.
 
 A ray can pass over a hole. If it emerges below the terrain, the result is
 `HOLE`. Use `fill_nodata="interpolate"` to estimate missing elevations before
-tracing rays.
+tracing rays. Interpolation requires at least one valid post. Posts beyond
+the interpolation search radius remain missing. To fill every hole with a
+known height, pass a number such as `fill_nodata=0`.
 
 ## Command line
 

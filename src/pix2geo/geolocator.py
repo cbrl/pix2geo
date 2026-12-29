@@ -240,7 +240,8 @@ class Geolocator:
         The longest grid-space segment, in meters. A segment is straight in the
         horizontal plane, and its height follows the curvature of the earth.
     max_range:
-        Maximum slant range in meters, or ``None`` for no limit.
+        Maximum terrain search range in meters, or ``None`` for no limit.
+        Occlusion checks always trace to the requested point.
     refraction:
         Ratio of horizontal ray curvature at sea level to Earth's curvature
         (0 to 0.5). Zero gives straight rays. Typical values are 0.13 for
@@ -372,7 +373,7 @@ class Geolocator:
         With ``check_occlusion=True``, ``visible`` is also False when the terrain
         blocks the line of sight by more than ``tolerance`` meters. A line of
         sight that goes below the surface in a hole or beyond the DEM edge is
-        blocked too.
+        blocked too. The target distance replaces ``max_range`` for this check.
         """
         # The line of sight from the camera to each point. With refraction, the camera
         # sees the point in the direction in which the bent ray starts.
@@ -395,7 +396,7 @@ class Geolocator:
             sight_in = sight.reshape(-1, 3)[idx]
             sight_in = sight_in / np.linalg.norm(sight_in, axis=-1, keepdims=True)
             dist = np.einsum("ij,ij->i", vec_in, sight_in)
-            t_stop = self._trace(cam.reshape(1, 3), sight_in)[0]
+            t_stop = self._trace(cam.reshape(1, 3), sight_in, dist)[0]
             blocked = np.zeros(np.shape(visible), dtype=bool)
             flat = blocked.reshape(-1)
             flat[idx] = t_stop < dist - tolerance
@@ -521,21 +522,23 @@ class Geolocator:
             geoid=self.terrain.geoid,
         )
 
-    def _trace(self, o: FloatArray, d: FloatArray) -> FloatArray:
+    def _trace(self, o: FloatArray, d: FloatArray, targets: FloatArray | None = None) -> FloatArray:
         """The ``(5, n)`` output of :meth:`~pix2geo.backends.Backend.trace_rays`."""
         # Batches limit the memory of each backend call. An empty batch also
         # makes one call, so the result always comes from the backend.
-        batches = [
-            self.backend.trace_rays(
+        batches = []
+        for start in range(0, max(len(d), 1), self.batch_size):
+            part = slice(start, start + self.batch_size)
+            batch = self.backend.trace_rays(
                 self.terrain,
-                o if len(o) == 1 else o[start : start + self.batch_size],
-                d[start : start + self.batch_size],
+                o if len(o) == 1 else o[part],
+                d[part],
                 max_range=self.max_range,
                 max_segment_length=self.max_segment_length,
                 refraction=self.refraction,
+                occlusion_distances=None if targets is None else targets[part],
             )
-            for start in range(0, max(len(d), 1), self.batch_size)
-        ]
+            batches.append(batch)
 
         return batches[0] if len(batches) == 1 else np.concatenate(batches, axis=1)
 
