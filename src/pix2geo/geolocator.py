@@ -69,21 +69,25 @@ def _camera_rays(camera: CameraModel, u: FloatArray, v: FloatArray) -> FloatArra
 
 
 def _grid_rays(camera: CameraModel, step: int) -> FloatArray:
-    """Build a read-only grid of camera-frame rays for the requested pixel spacing."""
+    """Build a grid of camera-frame rays for the requested pixel spacing."""
     u = np.arange(0, camera.width, step, dtype=float)
     v = np.arange(0, camera.height, step, dtype=float)
     uu, vv = np.meshgrid(u, v)
 
-    # Mark only the view read-only. The camera may reuse its own buffer.
-    rays = _camera_rays(camera, uu, vv).view()
-    rays.setflags(write=False)
-
-    return rays
+    return _camera_rays(camera, uu, vv)
 
 
 # Reuse the last two grids to avoid inverting lens distortion on every frame.
 # Include the type because named tuples of different types can compare equal.
-_cached_grid_rays = lru_cache(maxsize=2, typed=True)(_grid_rays)
+@lru_cache(maxsize=2, typed=True)
+def _cached_grid_rays(camera: CameraModel, step: int) -> FloatArray:
+    rays = _grid_rays(camera, step)
+    # A writable owner could be scratch space. A read-only view can have a
+    # writable base. Only a read-only owner guarantees stable storage.
+    if rays.flags.writeable or not rays.flags.owndata:
+        rays = rays.copy()
+        rays.setflags(write=False)
+    return rays
 
 
 def _image_rays(camera: CameraModel, step: int) -> FloatArray:
@@ -374,6 +378,8 @@ class Geolocator:
         blocks the line of sight by more than ``tolerance`` meters. A line of
         sight that goes below the surface in a hole or beyond the DEM edge is
         blocked too. The target distance replaces ``max_range`` for this check.
+        If refracted aiming fails to converge, the pixel coordinates are NaN
+        and ``visible`` is False.
         """
         # The line of sight from the camera to each point. With refraction, the camera
         # sees the point in the direction in which the bent ray starts.
@@ -384,6 +390,9 @@ class Geolocator:
             start, _ = aim_rays(cam.reshape(1, 3), vec.reshape(-1, 3), self.refraction)
             sight = start.reshape(vec.shape)
         u, v = camera.ray_to_pixel(pose.ecef_to_camera(sight))
+        if self.refraction:
+            valid = np.isfinite(sight).all(axis=-1)
+            u, v = np.where(valid, u, np.nan), np.where(valid, v, np.nan)
         visible = in_image(camera, u, v)
 
         # Cast a ray only to the points in view. A ray that stops before the
@@ -445,13 +454,12 @@ class Geolocator:
         normal = self.terrain.normal_at(lat, lon)
 
         # The unit ray directions at the hits, in the same local axes as the normals.
-        # With refraction, a few steps are enough. For k = 0.17, the error is less than
-        # 0.01 degrees.
         origin = np.broadcast_to(o, (*hit.shape, 3))[hit]
         ray = result.ecef[hit] - origin
-        ray /= np.linalg.norm(ray, axis=-1, keepdims=True)
         if self.refraction:
-            _, ray = aim_rays(origin, result.ecef[hit] - origin, self.refraction, 2, passes=1)
+            _, ray = aim_rays(origin, ray, self.refraction)
+        else:
+            ray /= np.linalg.norm(ray, axis=-1, keepdims=True)
         ray = rotate_to_enu(ray, lat, lon)
 
         # A height error dh moves the surface by dh * up along its normal, so the hit

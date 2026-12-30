@@ -293,6 +293,8 @@ class Terrain:
         if self._is_wgs84:
             X, Y = lon, lat
         else:
+            # PROJ expects paired coordinates, including for scalar/vector queries.
+            lon, lat = np.broadcast_arrays(lon, lat)
             X, Y = (np.asarray(c, float) for c in self._to_crs.transform(lon, lat))
         if self._lon_center is not None:
             X = wrap_lon(X, self._lon_center)

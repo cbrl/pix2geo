@@ -83,7 +83,14 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar
 import numpy as np
 
 from .._geodesy import WGS84_A, WGS84_B, WGS84_E2, WGS84_EP2
-from .._refraction import AIR_SCALE, AIR_STEPS, AIR_TOP, EARTH_RADIUS
+from .._refraction import (
+    AIR_MAX_STEPS,
+    AIR_SCALE,
+    AIR_STEP_LENGTH,
+    AIR_STEPS,
+    AIR_TOP,
+    EARTH_RADIUS,
+)
 from .._typing import (
     FloatArray,
     GridLut,
@@ -161,7 +168,7 @@ class Kernels(NamedTuple):
     clip_slab: Callable[..., tuple[float, float]]
     trace_segment: Callable[..., tuple[float, int]]
     ecef_to_geodetic: Callable[..., tuple[float, float, float]]
-    ecef_to_table: Callable[..., tuple[float, float, float]]
+    ecef_to_table: Callable[..., tuple[float, float, float, float]]
     table_to_grid: Callable[..., tuple[float, float]]
     ecef_to_grid: Callable[..., tuple[float, float, float]]
     cut_at_table: Callable[..., tuple[float, ...]]
@@ -633,7 +640,7 @@ def ecef_to_table(
     y: float,
     z: float,
     params: GridParams,
-) -> tuple[float, float, float]:
+) -> tuple[float, float, float, float]:
     # ECEF point to the fractional indices (u, v) of the lookup tables and the
     # ellipsoidal height. In affine mode, (u, v) are the grid coordinates. They
     # are exact for each point, also far outside the raster and the tables.
@@ -662,7 +669,8 @@ def ecef_to_table(
     u = params[P_AFFINE] * p1 + params[P_AFFINE + 1] * p2 + params[P_AFFINE + 2]
     v = params[P_AFFINE + 3] * p1 + params[P_AFFINE + 4] * p2 + params[P_AFFINE + 5]
 
-    return u, v, h
+    # Keep the wrapped longitude to detect discontinuities before interpolation.
+    return u, v, h, p1 if pole == 0.0 else ZERO
 
 
 def table_to_grid(
@@ -710,7 +718,7 @@ def ecef_to_grid(
     lut_y: GridLut,
 ) -> tuple[float, float, float]:
     # ECEF point to grid coordinates (x, y) and ellipsoidal height.
-    u, v, h = ecef_to_table(x, y, z, params)
+    u, v, h, _ = ecef_to_table(x, y, z, params)
     gx, gy = table_to_grid(u, v, params, lut_x, lut_y)
 
     return gx, gy, h
@@ -936,10 +944,14 @@ def bend_to(
     gx = ZERO
     gy = ZERO
     gz = ZERO
-    s = (tb - ta) / AIR_STEPS
+    # Match the atmospheric path length buckets in bend_rays.
+    steps = AIR_STEPS
+    while steps < AIR_MAX_STEPS and tb - ta > steps * AIR_STEP_LENGTH:
+        steps = steps * 2
+    s = (tb - ta) / steps
     ax, ay, az, _ = turn_rate(ox + ta * dx, oy + ta * dy, oz + ta * dz, dx, dy, dz, bend, params)
 
-    for n in range(AIR_STEPS):
+    for n in range(steps):
         # The rate in the middle of the step, and at its end.
         t = ta + (n + 0.5) * s
         bx, by, bz, _ = turn_rate(
@@ -1046,7 +1058,7 @@ def trace_one(
     x = ox + ta * dx + ex
     y = oy + ta * dy + ey
     z = oz + ta * dz + ez
-    au, av, az = ecef_to_table(x, y, z, params)
+    au, av, az, alon = ecef_to_table(x, y, z, params)
     ax, ay = table_to_grid(au, av, params, lut_x, lut_y)
 
     # The turn rate in the segment, and its part that points down.
@@ -1056,14 +1068,25 @@ def trace_one(
     sink = ZERO
 
     for k in range(nseg):
-        # The turn rate at the segment start gives the slope in the segment, which
-        # is the slope of the bent ray at the segment middle (leapfrog integration).
         if bend > 0.0:
-            wx, wy, wz, sink = turn_rate(x, y, z, dx, dy, dz, bend, params)
-            s = 0.5 * step if k == 0 else step
-            gx = gx + s * wx
-            gy = gy + s * wy
-            gz = gz + s * wz
+            # Use the same Runge-Kutta-Nystrom weights as bend_to. Split
+            # the velocity update around the chord slope (gx, gy, gz),
+            # which also interpolates the offset at a hit. Finish the
+            # previous step with the rate at this shared endpoint.
+            rx, ry, rz, _ = turn_rate(x, y, z, dx, dy, dz, bend, params)
+            if k > 0:
+                gx = gx + step / 6.0 * (2.0 * wx + rx)
+                gy = gy + step / 6.0 * (2.0 * wy + ry)
+                gz = gz + step / 6.0 * (2.0 * wz + rz)
+            wx, wy, wz, sink = turn_rate(
+                x + 0.5 * step * (dx + gx + 0.25 * step * rx),
+                y + 0.5 * step * (dy + gy + 0.25 * step * ry),
+                z + 0.5 * step * (dz + gz + 0.25 * step * rz),
+                dx, dy, dz, bend, params,
+            )  # fmt: skip
+            gx = gx + step / 6.0 * (rx + 2.0 * wx)
+            gy = gy + step / 6.0 * (ry + 2.0 * wy)
+            gz = gz + step / 6.0 * (rz + 2.0 * wz)
         ex = ex + step * gx
         ey = ey + step * gy
         ez = ez + step * gz
@@ -1073,66 +1096,107 @@ def trace_one(
         x = ox + tb * dx + ex
         y = oy + tb * dy + ey
         z = oz + tb * dz + ez
-        bu, bv, bz = ecef_to_table(x, y, z, params)
+        bu, bv, bz, blon = ecef_to_table(x, y, z, params)
         bx, by = table_to_grid(bu, bv, params, lut_x, lut_y)
 
-        # The walk goes from the point p to the point q. This is either the full
-        # segment, or the part inside the lookup tables when the end lies outside
-        # them (NaN).
-        tp, px, py, pz = ta, ax, ay, az
-        tq, qx, qy, qz = tb, bx, by, bz
-        if not (math.isfinite(ax + ay) and math.isfinite(bx + by)):
-            # Give the line through both ends of the segment.
-            tp, px, py, pz, tq, qx, qy, qz = cut_at_table(
-                ox + ex - tb * gx, oy + ey - tb * gy, oz + ez - tb * gz,
-                dx + gx, dy + gy, dz + gz,
-                ta, tb, au, av, bu, bv, params, lut_x, lut_y,
-            )  # fmt: skip
+        # A jump in wrapped longitude crosses the meridian opposite the
+        # raster center. Walk to that edge, then resume at the other edge.
+        # Unwrap in table space so rotated grids shift along both axes.
+        parts = 1
+        seam_t = ZERO
+        seam_u = ZERO
+        seam_v = ZERO
+        seam_z = ZERO
+        du = ZERO
+        dv = ZERO
+        if blon - alon > 180.0 or alon - blon > 180.0:
+            parts = 2
+            shift = np.float64(360.0) if blon < alon else np.float64(-360.0)
+            edge = params[P_WRAP] + 0.5 * shift
+            span = blon - alon + shift
+            f = (edge - alon) / span if span != 0.0 else ZERO
+            f = min(max(f, ZERO), np.float64(1.0))
+            du = params[P_AFFINE] * shift
+            dv = params[P_AFFINE + 3] * shift
+            seam_t = ta + f * (tb - ta)
+            seam_u = au + f * (bu - au + du)
+            seam_v = av + f * (bv - av + dv)
+            # Evaluate the bent ray at the split to preserve its height.
+            s = seam_t - tb
+            c = 0.5 * s * (seam_t - ta)
+            _, _, seam_z, _ = ecef_to_table(
+                x + s * (dx + gx) + c * wx,
+                y + s * (dy + gy) + c * wy,
+                z + s * (dz + gz) + c * wz,
+                params,
+            )
 
-        # Reject segments outside the lookup table or entirely beyond
-        # one raster edge. This keeps traversal indices within int32.
-        finite = math.isfinite(px + py) and math.isfinite(qx + qy)
-        overlaps = (
-            (px >= 0.0 or qx >= 0.0) and (px <= cols or qx <= cols)
-            and (py >= 0.0 or qy >= 0.0) and (py <= rows or qy <= rows)
-        )  # fmt: skip
-        if finite and overlaps:
-            # The walk uses grid coordinates relative to the grid point next
-            # to the segment start, in the number types of the walk.
-            col0 = index(px)
-            row0 = index(py)
+        for part in range(parts):
+            tp, pu, pv, px, py, pz = ta, au, av, ax, ay, az
+            tq, qu, qv, qx, qy, qz = tb, bu, bv, bx, by, bz
+            if parts == 2:
+                if part == 0:
+                    tq, qu, qv, qz = seam_t, seam_u, seam_v, seam_z
+                    qx, qy = table_to_grid(qu, qv, params, lut_x, lut_y)
+                else:
+                    tp, pu, pv, pz = seam_t, seam_u - du, seam_v - dv, seam_z
+                    px, py = table_to_grid(pu, pv, params, lut_x, lut_y)
+                if tp >= tq:
+                    continue
 
-            # The height of a straight line above a sphere of radius R is
-            # almost a parabola. Its second derivative is the square of the
-            # horizontal speed, divided by the distance from the center. The
-            # air makes it smaller.
-            length = tq - tp
-            rise = qz - pz
-            curve = 0.5 * (length * length - rise * rise) / (radius + pz)
-            curve = curve - 0.5 * length * length * sink
-            t, state = trace_segment(
-                hgt, pyr, offs, shp, row0, col0,
-                real(px - col0), real(py - row0), real(pz),
-                real(qx - col0), real(qy - row0), real(qz),
-                real(curve), stack,
-            )  # fmt: skip
-
-            # Convert the segment fraction to the ray parameter. Only the
-            # first segment can start underground at the camera. A later
-            # segment that starts below terrain has just left a hole.
-            if state != S_CONTINUE:
-                if state == S_UNDERGROUND and k > 0:
-                    state = S_HOLE
-                t_stop = tp + t * (tq - tp)
-                s = t_stop - tb
-                c = 0.5 * s * (t_stop - ta)
-                return (
-                    t_stop, state,
-                    ex + s * gx + c * wx, ey + s * gy + c * wy, ez + s * gz + c * wz,
+            if not (math.isfinite(px + py) and math.isfinite(qx + qy)):
+                # Clip only this continuous piece to the lookup tables.
+                tp, px, py, pz, tq, qx, qy, qz = cut_at_table(
+                    ox + ex - tb * gx, oy + ey - tb * gy, oz + ez - tb * gz,
+                    dx + gx, dy + gy, dz + gz,
+                    tp, tq, pu, pv, qu, qv, params, lut_x, lut_y,
                 )  # fmt: skip
+
+            # Reject segments outside the lookup table or entirely beyond
+            # one raster edge. This keeps traversal indices within int32.
+            finite = math.isfinite(px + py) and math.isfinite(qx + qy)
+            overlaps = (
+                (px >= 0.0 or qx >= 0.0) and (px <= cols or qx <= cols)
+                and (py >= 0.0 or qy >= 0.0) and (py <= rows or qy <= rows)
+            )  # fmt: skip
+            if finite and overlaps:
+                # The walk uses grid coordinates relative to the grid point next
+                # to the segment start, in the number types of the walk.
+                col0 = index(px)
+                row0 = index(py)
+
+                # The height of a straight line above a sphere of radius R is
+                # almost a parabola. Its second derivative is the square of the
+                # horizontal speed, divided by the distance from the center. The
+                # air makes it smaller.
+                length = tq - tp
+                rise = qz - pz
+                curve = 0.5 * (length * length - rise * rise) / (radius + pz)
+                curve = curve - 0.5 * length * length * sink
+                t, state = trace_segment(
+                    hgt, pyr, offs, shp, row0, col0,
+                    real(px - col0), real(py - row0), real(pz),
+                    real(qx - col0), real(qy - row0), real(qz),
+                    real(curve), stack,
+                )  # fmt: skip
+
+                # Convert the segment fraction to the ray parameter. Only the
+                # first segment can start underground at the camera. A later
+                # segment that starts below terrain has just left a hole.
+                if state != S_CONTINUE:
+                    if state == S_UNDERGROUND and (k > 0 or part > 0):
+                        state = S_HOLE
+                    t_stop = tp + t * (tq - tp)
+                    s = t_stop - tb
+                    c = 0.5 * s * (t_stop - ta)
+                    return (
+                        t_stop, state,
+                        ex + s * gx + c * wx, ey + s * gy + c * wy, ez + s * gz + c * wz,
+                    )  # fmt: skip
 
         ta = tb
         au = bu
+        alon = blon
         av = bv
         ax = bx
         ay = by

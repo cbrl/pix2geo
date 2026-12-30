@@ -47,6 +47,12 @@ class CameraModel(Protocol):
 
         Inputs ``u`` and ``v`` have matching shapes. Append an axis of length
         three to that shape and use NaN where the lens has no ray.
+
+        Keep the result valid until the geolocator finishes using it.
+        To let the image cache retain the array without copying, return
+        a float64 array that owns its data and has ``writeable=False``.
+        This promises the data will remain unchanged, including through
+        any other views. The cache copies writable arrays and views.
         """
         ...
 
@@ -464,7 +470,8 @@ class CameraIntrinsics:
     def pixel_to_ray(self, u: ArrayLike, v: ArrayLike) -> FloatArray:
         """Pixel coordinates to unit ray directions in the camera frame.
 
-        Returns an array of shape ``(..., 3)``.
+        Returns a read-only array of shape ``(..., 3)``. Use ``.copy()``
+        to obtain a writable array.
         """
         # The point (xn, yn, 1) on the z = 1 plane gives the ray direction.
         # Divide it by its length, and write it into the output in place.
@@ -474,6 +481,7 @@ class CameraIntrinsics:
         np.multiply(xn, inv, out=rays[..., 0])
         np.multiply(yn, inv, out=rays[..., 1])
         rays[..., 2] = inv
+        rays.setflags(write=False)
 
         return rays
 

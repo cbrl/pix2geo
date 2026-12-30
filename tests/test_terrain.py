@@ -51,6 +51,17 @@ def test_pyramid_is_max_quadtree():
         np.testing.assert_array_equal(pyr.data[o : o + lv.size], lv.ravel())
 
 
+def test_height_at_broadcasts_coordinates(hills_terrain):
+    lat = np.array([LAT0, LAT0 + 0.0001])
+    lon = np.array([LON0, LON0 + 0.0002, LON0 - 0.0001])
+    for terrain in (hills_terrain, utm_terrain(20)):
+        expected = np.array([[terrain.height_at(y, x) for x in lon] for y in lat])
+        assert np.isfinite(expected).all()
+        np.testing.assert_allclose(terrain.height_at(lat, LON0), expected[:, 0])
+        np.testing.assert_allclose(terrain.height_at(LAT0, lon), expected[0])
+        np.testing.assert_allclose(terrain.height_at(lat[:, None], lon), expected)
+
+
 def test_height_at_matches_posts(hills_terrain):
     t = hills_terrain
     lon, lat = t.grid_to_lonlat(np.array([10.0, 250.0]), np.array([20.0, 300.0]))

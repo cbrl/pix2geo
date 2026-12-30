@@ -290,6 +290,22 @@ def test_utm_terrain():
     np.testing.assert_allclose(res.alt, ter.height_at(res.lat, res.lon), atol=0.01)
 
 
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("offset", [-0.000002, 0.000002])
+def test_global_wrap_crossing(backend_name, direction, offset):
+    # A remote ridge raises the clip ceiling. The segment straddles the
+    # seam, with the true hit either just before or just after the split.
+    h = np.full((3, 361), 100, np.float32)
+    h[:, 179:182] = 200
+    terrain = Terrain.from_array(h, Affine(1, 0, -180.5, 0, -0.01, 0.015))
+    target = direction * (180 + offset)
+    pose = CameraPose.look_at(0, direction * 179.99, 1100, 0, target, 100)
+    result = Geolocator(terrain, backend_name).pixel_to_geo(CAM, pose, (CAM.cx, CAM.cy))
+    assert result.hit
+    assert (float(result.lon) - target + 180) % 360 - 180 == pytest.approx(0, abs=1e-7)
+    assert float(result.alt) == pytest.approx(terrain.height_at(result.lat, result.lon), abs=0.01)
+
+
 def test_antimeridian():
     # A DEM from 179.5 E to 180.5 E (= 179.5 W), stored with longitudes > 180.
     n = 400
@@ -655,6 +671,46 @@ def test_a_pixel_without_a_ray_is_invalid(backend_name):
     pose = CameraPose.from_euler(LAT0, LON0, 1000.0, yaw=0, pitch=-90, roll=0)
     res = geo.pixel_to_geo(cam, pose, [(0, 0), (200, 200), (200, 0.5)])
     assert res.status.tolist() == [RayStatus.INVALID, RayStatus.HIT, RayStatus.SKY]
+
+
+@pytest.mark.parametrize("readonly_view", [False, True])
+def test_cached_grid_survives_camera_buffer_reuse(hills_terrain, readonly_view):
+    buffer = np.empty((3, 3, 3))
+    output = buffer
+    if readonly_view:
+        output = buffer.view()
+        output.setflags(write=False)
+
+    @dataclass(unsafe_hash=True)
+    class BufferedCamera(Fisheye):
+        def pixel_to_ray(self, u, v):
+            buffer[:] = super().pixel_to_ray(u, v)
+            return output
+
+    cam = BufferedCamera(3, 3, f=3.0)
+    geo = Geolocator(hills_terrain, "python")
+    pose = CameraPose.from_euler(LAT0, LON0, 2500, 0, -90, 0)
+    first = geo.image_to_geo(cam, pose)
+    assert first.hit.all()
+    geo.pixel_to_geo(cam, pose, np.zeros((3, 3, 2)))
+    again = geo.image_to_geo(cam, pose)
+    np.testing.assert_array_equal(again.ecef, first.ecef)
+
+
+def test_cache_retains_readonly_owned_rays():
+    from pix2geo.geolocator import _image_rays
+
+    rays = np.zeros((3, 3, 3))
+    rays[..., 2] = 1
+    rays.setflags(write=False)
+
+    @dataclass(unsafe_hash=True)
+    class StableCamera(Fisheye):
+        def pixel_to_ray(self, u, v):
+            return rays
+
+    cam = StableCamera(3, 3, f=3.0)
+    assert _image_rays(cam, 1) is rays
 
 
 def test_grid_rays_follow_a_changed_camera(hills_terrain):

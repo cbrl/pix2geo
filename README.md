@@ -254,8 +254,13 @@ res = geo.image_to_geo(Fisheye(2000, 2000, f=600.0), pose, step=32)
 
 Return unit vectors of shape `(..., 3)` from `pixel_to_ray`. Accept vectors of
 any length in `ray_to_pixel`. Use NaN for undefined rays or projections.
-If your camera hashes by value, `image_to_geo` can reuse its rays across frames.
-Otherwise it recomputes them on each call.
+
+If your camera can be hashed by value, `image_to_geo` can reuse its rays across
+frames. Otherwise it recomputes them on each call. The cache copies writable
+arrays and views, so a camera can reuse those buffers after the call. To avoid
+the copy, return a `float64` array that owns its data, call
+`rays.setflags(write=False)` before returning it, and never modify the data
+through another view.
 
 ## Atmospheric refraction
 
@@ -275,8 +280,11 @@ At 0.13, that gives about 1 m at 10 km and 9 m at 30 km.
 The model assumes that bending decreases exponentially with altitude. Near
 warm or cold ground, the actual coefficient can be large or even negative.
 Treat long paths close to the ground with caution. `Geolocator` accepts values
-from 0 to 0.5 and uses the same model for both projection directions.
-`CameraPose.look_at` always aims along a straight line.
+from 0 to 0.5 and uses the same model for both projection directions. Long
+paths through the atmosphere use finer integration steps. If the inverse solver
+cannot reach the target, `geo_to_pixel` returns NaN pixel coordinates and
+`visible=False` for that point. `CameraPose.look_at` always aims along a
+straight line.
 
 ## Choose a backend
 

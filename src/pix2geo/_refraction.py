@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._geodesy import WGS84_B, WGS84_E2, WGS84_EP2, ray_ellipsoid_intersection
+from ._geodesy import WGS84_A, WGS84_B, WGS84_E2, WGS84_EP2, ray_ellipsoid_intersection
 from ._typing import FloatArray
 
 #: The mean earth radius in meters, for the definition of ``k``.
@@ -39,15 +39,21 @@ AIR_SCALE = 10_400.0
 #: A ray is straight above this height in meters.
 AIR_TOP = 80_000.0
 
-#: Integration steps for the part of a ray in the air.
+#: Use a short fixed loop for local rays. Double the number of steps for
+#: longer paths in the atmosphere, up to the length of a grazing pass.
 AIR_STEPS = 8
+AIR_STEP_LENGTH = 8_000.0
+AIR_MAX_STEPS = 256
+
+#: Maximum transverse miss in meters for inverse projection.
+_AIM_TOLERANCE = 1e-5
 
 # The rays go through the integration in chunks that fit in the CPU cache.
 _CHUNK = 8192
 
 
 def bend_rays(
-    o: FloatArray, d: FloatArray, t: FloatArray, k: float, steps: int = AIR_STEPS
+    o: FloatArray, d: FloatArray, t: FloatArray, k: float
 ) -> tuple[FloatArray, FloatArray]:
     """Return the position and direction corrections to the straight ray at t.
 
@@ -59,18 +65,34 @@ def bend_rays(
     for start in range(0, len(d), _CHUNK):
         part = slice(start, start + _CHUNK)
         origin = o if len(o) == 1 else o[part]
-        offset[part], turn[part] = _bend(origin, d[part], t[part], k, steps)
+        near, far = ray_ellipsoid_intersection(origin, d[part], AIR_TOP)
+        entry = np.where(near > 0, near, np.where(far > 0, 0.0, np.inf))
+        t_air = np.minimum(entry, t[part])
+        length = t[part] - t_air
+
+        # Group by atmospheric path length. An orbital ray in a batch of
+        # local rays should not change their step size or computation cost.
+        steps = AIR_STEPS
+        if not (length > steps * AIR_STEP_LENGTH).any():
+            offset[part], turn[part] = _bend(origin, d[part], t[part], t_air, k, steps)
+            continue
+
+        pending = np.arange(len(length))
+        while len(pending):
+            longer = (steps < AIR_MAX_STEPS) & (length[pending] > steps * AIR_STEP_LENGTH)
+            group, pending = pending[~longer], pending[longer]
+            if len(group):
+                rows = start + group
+                origins = origin if len(o) == 1 else origin[group]
+                offset[rows], turn[rows] = _bend(origins, d[rows], t[rows], t_air[group], k, steps)
+            steps *= 2
 
     return offset, turn
 
 
 def _bend(
-    o: FloatArray, d: FloatArray, t: FloatArray, k: float, steps: int
+    o: FloatArray, d: FloatArray, t: FloatArray, t_air: FloatArray, k: float, steps: int
 ) -> tuple[FloatArray, FloatArray]:
-    # The ray is straight until it enters the air. A ray that does not enter it
-    # gets steps of length zero.
-    near, far = ray_ellipsoid_intersection(o, d, AIR_TOP)
-    t_air = np.minimum(np.where(near > 0, near, np.where(far > 0, 0.0, np.inf)), t)
     step = ((t - t_air) / steps)[:, None]
 
     # The Runge-Kutta-Nystrom method of order 4. The last rate of a step is also
@@ -110,28 +132,59 @@ def _turn_rate(p: FloatArray, d: FloatArray, k: float) -> FloatArray:
 
 
 def aim_rays(
-    o: FloatArray, vec: FloatArray, k: float, steps: int = AIR_STEPS, passes: int = 8
+    o: FloatArray, vec: FloatArray, k: float, passes: int = 16
 ) -> tuple[FloatArray, FloatArray]:
-    """Find the departure and arrival directions for rays from o to o + vec.
+    """Find departure and arrival directions for rays from o to o + vec.
 
-    Uses the departure direction to project a point into the camera. It
-    points slightly above the straight line. The inputs follow the shapes
-    of ``o`` and ``d`` in :func:`bend_rays`. Limit the iterations with ``passes``.
+    Return NaN for coincident points or rays that fail to converge. Each
+    iteration works only on rays that still miss their target.
     """
-    # Bend the ray to the point, then aim higher by the offset. Each pass makes
-	# the error much smaller. A long ray with a strong bend needs more passes.
-	# When a pass changes the direction by less than 1e-7 rad, the error left
-	# is at least 10 times smaller, which is 1 mm at 100 km.
-    start = vec / np.linalg.norm(vec, axis=1, keepdims=True)
+    # Bound the memory for the per-ray iteration history on large frames.
+    start, end = np.empty_like(vec), np.empty_like(vec)
+    for i in range(0, len(vec), _CHUNK):
+        part = slice(i, i + _CHUNK)
+        origin = o if len(o) == 1 else o[part]
+        start[part], end[part] = _aim(origin, vec[part], k, passes)
+    return start, end
+
+
+def _aim(o: FloatArray, vec: FloatArray, k: float, passes: int) -> tuple[FloatArray, FloatArray]:
+    distance = np.linalg.norm(vec, axis=1)
+    todo = np.flatnonzero((distance > 0) & np.isfinite(distance))
+    start, end = np.full_like(vec, np.nan), np.full_like(vec, np.nan)
+    direction = vec[todo] / distance[todo, None]
+    previous = None
     for _ in range(passes):
-        t = np.vecdot(vec, start)
-        offset, turn = bend_rays(o, start, t, k, steps)
-        last = start
-        start = vec - offset
-        start /= np.linalg.norm(start, axis=1, keepdims=True)
-        if not (np.abs(start - last) > 1e-7).any():
+        if not len(todo):
             break
-    end = start + turn
+        target = vec[todo]
+        t = np.vecdot(target, direction)
+        offset, turn = bend_rays(o if len(o) == 1 else o[todo], direction, t, k)
+        error = target - t[:, None] * direction - offset
+        done = np.linalg.norm(error, axis=1) <= _AIM_TOLERANCE
+        start[todo[done]] = direction[done]
+        end[todo[done]] = direction[done] + turn[done]
+
+        # Correct the transverse miss. At grazing incidence a small change
+        # in aim also changes the bend substantially. Estimate that response
+        # with a secant step along the last correction and bound its gain.
+        todo = todo[~done]
+        if not len(todo):
+            break
+        direction = direction[~done]
+        miss = error[~done]
+        if previous is not None:
+            last_miss, last_step = previous
+            change = miss - last_miss[~done]
+            gain = -np.vecdot(last_step[~done], change) / np.maximum(
+                np.vecdot(change, change), 1e-30
+            )
+            correction = miss * np.clip(gain, 0.5, 4.0)[:, None]
+        else:
+            correction = miss
+        previous = miss, correction
+        direction += correction / t[~done, None]
+        direction /= np.linalg.norm(direction, axis=1, keepdims=True)
 
     return start, end / np.linalg.norm(end, axis=1, keepdims=True)
 
@@ -144,26 +197,41 @@ def bent_ray_ellipsoid_intersection(
     Returns the ray parameter and ECEF position. Rays that miss or start
     below the ellipsoid give NaN. See :func:`bend_rays` for input shapes.
     """
-    # Start at the hit of the straight ray. A straight ray that passes above the
-    # ellipsoid starts at its lowest point, because the bend can still bring it down.
+    # Minimize the ellipsoid equation along the line. At mid-latitudes
+    # closest approach to Earth's center can lie behind the camera.
+    axes = np.array([WGS84_A + height, WGS84_A + height, WGS84_B + height])
+
+    def closest(origin: FloatArray, direction: FloatArray) -> FloatArray:
+        scaled = direction / axes
+        return -np.vecdot(origin / axes, scaled) / np.vecdot(scaled, scaled)
+
+    # Start at the straight hit, or at the minimum if bending is needed.
     near, _ = ray_ellipsoid_intersection(o, d, height)
-    lowest = -np.vecdot(np.broadcast_to(o, d.shape), d)
-    t = np.where(np.isnan(near), lowest, near)
+    t = np.where(np.isnan(near), closest(o, d), near)
     t[~(t > 0)] = np.nan
     points = np.full(d.shape, np.nan)
 
-    # Follow the bent ray to t, then go straight on, or back, to the ellipsoid. The
-    # error of a pass is the square of its last distance, over the earth radius.
+    # Intersect the local tangent with the ellipsoid. While the tangent
+    # still misses, advance to its minimum. Near grazing incidence it can
+    # take many such steps before the tangent first reaches the surface.
     todo = np.flatnonzero(np.isfinite(t))
-    d = d[todo]
-    o = o if len(o) == 1 else o[todo]
-    for _ in range(5):
-        offset, turn = bend_rays(o, d, t[todo], k)
-        p, along = o + t[todo, None] * d + offset, d + turn
+    for _ in range(32):
+        if not len(todo):
+            break
+        origin = o if len(o) == 1 else o[todo]
+        direction = d[todo]
+        offset, turn = bend_rays(origin, direction, t[todo], k)
+        p = origin + t[todo, None] * direction + offset
+        along = direction + turn
         near, _ = ray_ellipsoid_intersection(p, along, height)
-        lowest = -np.vecdot(p, along)
-        t[todo] += np.where(np.isnan(near), lowest, near)
-    t[todo[np.isnan(near)]] = np.nan
-    points[todo] = p + near[:, None] * along
+        delta = np.where(np.isnan(near), closest(p, along), near)
+        t[todo] += delta
 
+        # A stationary minimum above the surface is a genuine miss.
+        # Accept only a converged intersection in front of the camera.
+        done = (np.abs(near) <= 1e-4) & (t[todo] > 0)
+        points[todo[done]] = p[done] + near[done, None] * along[done]
+        todo = todo[(np.abs(delta) > 1e-4) & (t[todo] > 0)]
+
+    t[~np.isfinite(points[:, 0])] = np.nan
     return t, points
