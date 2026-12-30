@@ -169,10 +169,6 @@ def test_walk_matches_a_test_of_each_cell():
         b = a + rng.uniform(-size, size, 2)
         if n % 2:
             a, b = np.round(a), np.round(b)
-            # Skip a segment that runs exactly along a border. If one side is a hole
-            # there, the walk can test a later cell before an earlier one.
-            if (a[0] == b[0]) != (a[1] == b[1]):
-                continue
         if (np.maximum(a, b) < 0).any() or (np.minimum(a, b) > [cols, rows]).any():
             continue
         z0, z1 = rng.uniform(4, 16), rng.uniform(-4, 12)

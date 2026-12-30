@@ -142,12 +142,12 @@ class Backend:
         * Row 4: the :class:`~pix2geo.status.RayStatus` value.
         """
         directions = np.ascontiguousarray(dirs, dtype=np.float64)
-        limits = make_ray_limits(terrain, max_range, max_segment_length, refraction)
+        targets = None
         if occlusion_distances is not None:
             targets = np.asarray(occlusion_distances, dtype=np.float64)
             if targets.shape != (len(directions),) or not np.isfinite(targets).all():
                 raise ValueError("expected one finite occlusion distance per ray")
-            limits = np.concatenate((limits, targets))
+        limits = make_ray_limits(terrain, max_range, max_segment_length, refraction, targets)
         return self._trace_rays(
             terrain,
             np.ascontiguousarray(orig, dtype=np.float64),

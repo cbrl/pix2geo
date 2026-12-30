@@ -74,6 +74,20 @@ def test_height_at_matches_posts(hills_terrain):
     assert np.isnan(t.height_at(LAT0 + 5, LON0))
 
 
+def test_shared_edges_and_corners_use_a_complete_cell():
+    # Only the upper left cell is complete. Its right and bottom edges
+    # and their common corner belong to it, even next to holes.
+    h = np.full((3, 3), np.nan)
+    h[:2, :2] = 42
+    terrain = Terrain.from_array(h, Affine(1, 0, -0.5, 0, -1, 0.5))
+    lon, lat = terrain.grid_to_lonlat([1, 0.5, 1, 1.01, 1], [0.5, 1, 1, 1, 1.01])
+    np.testing.assert_equal(terrain.height_at(lat, lon), [42, 42, 42, np.nan, np.nan])
+    for smooth in (False, True):
+        normals = terrain.normal_at(lat, lon, smooth=smooth)
+        np.testing.assert_allclose(normals[:3], [[0, 0, 1]] * 3)
+        assert np.isnan(normals[3:]).all()
+
+
 def rough_terrain(kind, n=60):
     """Vary the posts randomly so neighboring cells have different slopes."""
     h = np.random.default_rng(5).uniform(1000.0, 1040.0, (n, n)).astype(np.float32)
@@ -176,6 +190,8 @@ def test_nodata_and_fill(tmp_path):
 def test_interpolation_requires_a_donor():
     h = np.full((10, 10), np.nan, np.float32)
     tr = Affine(0.01, 0, 0, 0, -0.01, 1)
+    with pytest.raises(ValueError, match="no valid data"):
+        Terrain.from_array(h, tr)
     with pytest.raises(ValueError, match="no valid data"):
         Terrain.from_array(h, tr, fill_nodata="interpolate")
     assert Terrain.from_array(h, tr, fill_nodata=0).h_max == 0

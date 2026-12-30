@@ -73,7 +73,9 @@ def _cell_maximum(h: NDArray[np.float32]) -> NDArray[np.float32]:
     """The maximum of the four corner posts of each cell. A NaN corner gives ``-inf``."""
     # The four slices are the top-left, top-right, bottom-left and bottom-right
     # corners of every cell. np.maximum propagates NaN.
-    cell = np.maximum(np.maximum(h[:-1, :-1], h[:-1, 1:]), np.maximum(h[1:, :-1], h[1:, 1:]))
+    cell = np.maximum(h[:-1, :-1], h[:-1, 1:])
+    np.maximum(cell, h[1:, :-1], out=cell)
+    np.maximum(cell, h[1:, 1:], out=cell)
     cell[np.isnan(cell)] = -np.inf
 
     return cell

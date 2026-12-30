@@ -89,7 +89,8 @@ class Terrain:
     coordinates identify posts by column and row. Between posts, heights
     vary bilinearly. Four neighboring posts define one cell, so a raster
     with R rows and C columns has (R-1)x(C-1) cells. A missing post leaves
-    a hole in every cell that touches it.
+    a hole in every cell that touches it. Each complete cell includes
+    its edges and corners, even next to a hole.
 
     The loader converts orthometric heights to WGS84 ellipsoidal heights
     by adding the geoid undulation.
@@ -136,15 +137,15 @@ class Terrain:
         if self.geoid is not None:
             h += self._geoid_grid(self.geoid, h.shape, geoid_max_grid)
 
-        finite = h[np.isfinite(h)]
-        if finite.size == 0:
+        # Ignore NaN posts without gathering a second copy of the grid.
+        self.h_min = float(np.fmin.reduce(h, axis=None, initial=np.inf))
+        self.h_max = float(np.fmax.reduce(h, axis=None, initial=-np.inf))
+        if not (math.isfinite(self.h_min) and math.isfinite(self.h_max)):
             raise ValueError("the elevation model has no valid data")
 
         # The derived state below needs heights that do not change.
         h.flags.writeable = False
         self.heights: HeightGrid = h
-        self.h_min = float(finite.min())
-        self.h_max = float(finite.max())
         self.pyramid = HeightPyramid(h)
         self._grid_mapping: GridMapping | None = None
         self._bounding_sphere: tuple[FloatArray, float] | None = None

@@ -9,7 +9,7 @@ from ._typing import ArrayLike, BoolArray, FloatArray, IntArray
 
 
 def _find_cells(
-    shape: tuple[int, ...], x: FloatArray, y: FloatArray
+    grid: NDArray[np.floating], x: FloatArray, y: FloatArray
 ) -> tuple[BoolArray, IntArray, IntArray, FloatArray, FloatArray]:
     """Locate each point within a grid cell.
 
@@ -17,7 +17,7 @@ def _find_cells(
     Only those points have entries in the remaining arrays. Indices i and j
     select the row and column. Fractions u and v run from 0 to 1 along x and y.
     """
-    rows, cols = shape
+    rows, cols = grid.shape
     ok = np.asarray((x >= 0) & (x <= cols - 1) & (y >= 0) & (y <= rows - 1))
     xs, ys = x[ok], y[ok]
 
@@ -26,19 +26,46 @@ def _find_cells(
     j = np.minimum(np.floor(xs).astype(np.int64), max(cols - 2, 0))
     i = np.minimum(np.floor(ys).astype(np.int64), max(rows - 2, 0))
 
+    # Prefer the cell below and to the right. On an internal edge or
+    # corner a neighboring cell can still cover the point if this one
+    # has a missing post. Keep the same choice for heights and slopes.
+    left = (xs == j) & (j > 0)
+    above = (ys == i) & (i > 0)
+    edge = np.flatnonzero(left | above)
+    if edge.size and rows > 1 and cols > 1:
+        missing = edge[~_complete_cells(grid, i[edge], j[edge])]
+        for di, dj in ((0, 1), (1, 0), (1, 1)):
+            if not missing.size:
+                break
+            r = i[missing] - di * above[missing]
+            c = j[missing] - dj * left[missing]
+            take = _complete_cells(grid, r, c)
+            i[missing[take]], j[missing[take]] = r[take], c[take]
+            missing = missing[~take]
+
     return ok, i, j, xs - j, ys - i
+
+
+def _complete_cells(grid: NDArray[np.floating], i: IntArray, j: IntArray) -> BoolArray:
+    """Whether all four posts of each cell are present."""
+    return (
+        np.isfinite(grid[i, j])
+        & np.isfinite(grid[i, j + 1])
+        & np.isfinite(grid[i + 1, j])
+        & np.isfinite(grid[i + 1, j + 1])
+    )
 
 
 def bilinear_sample(grid: NDArray[np.floating], x: ArrayLike, y: ArrayLike) -> FloatArray:
     """Bilinear interpolation of ``grid`` at pixel-center coordinates.
 
     ``x`` is the column and ``y`` is the row, with integer values at pixel
-    centers. Points outside ``[0, cols-1] x [0, rows-1]`` give NaN. NaN
-    values in ``grid`` propagate into the result.
+    centers. Points outside ``[0, cols-1] x [0, rows-1]`` give NaN. On a
+    shared boundary any complete cell can supply the height.
     """
     x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
     out = np.full(x.shape, np.nan)
-    ok, i, j, u, v = _find_cells(grid.shape, x, y)
+    ok, i, j, u, v = _find_cells(grid, x, y)
     if not ok.any():
         return out
 
@@ -61,14 +88,14 @@ def bilinear_gradient(
     """The change of the bilinear surface for one grid step along x, and along y.
 
     These are the exact derivatives in each point's cell. The derivatives jump
-    at the border between two cells. A point there uses the cell on its right,
-    or the cell below it. ``grid`` needs at least 2 x 2 posts. The coordinates
+    at the border between two cells. Prefer the cell below and to the right
+    when it has data. ``grid`` needs at least 2 x 2 posts. The coordinates
     and the NaN results are the same as in :func:`bilinear_sample`.
     """
     x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
     along_x = np.full(x.shape, np.nan)
     along_y = np.full(x.shape, np.nan)
-    ok, i, j, u, v = _find_cells(grid.shape, x, y)
+    ok, i, j, u, v = _find_cells(grid, x, y)
 
     # The posts of the cell. The names are for a raster with north at the top.
     nw, ne = grid[i, j].astype(float), grid[i, j + 1].astype(float)

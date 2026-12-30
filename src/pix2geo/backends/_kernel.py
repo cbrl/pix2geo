@@ -31,8 +31,8 @@ Algorithm
    c. At a leaf, read the four corner posts and solve a quadratic for
       the intersection with the bilinear surface.
 
-4. **Return the first crossing from above.** The traversal order makes
-   this the nearest hit. Evaluate the ECEF ray at the hit parameter and
+4. **Return the nearest crossing from above.** For a segment along a cell
+   edge, compare stops on both sides. Evaluate the ECEF ray at the hit and
    convert the point to latitude, longitude, and height.
 
 If a ray enters a cell below the surface, the crossing location is
@@ -203,7 +203,8 @@ L_SEGMENT = 3
 L_CENTER = 4
 L_RADIUS = 7
 L_BEND = 8
-N_LIMITS = 9  # For occlusion only, limits[N_LIMITS + r] holds the distance to target r.
+L_OCCLUSION = 9
+N_LIMITS = 10  # For occlusion only, limits[N_LIMITS + r] holds the distance to target r.
 
 #: Variables that start with this value are float64 on the GPU. A literal is not.
 ZERO: float = np.float64(0.0)
@@ -269,6 +270,7 @@ def make_ray_limits(
     max_range: float | None,
     max_segment_length: float,
     refraction: float = 0.0,
+    occlusion_distances: FloatArray | None = None,
 ) -> RayLimits:
     """Pack the ray clip settings into the ``limits`` vector.
 
@@ -283,9 +285,11 @@ def make_ray_limits(
       height band.
     * ``limits[L_BEND]``: the curvature (1/m) of a horizontal ray at sea level, from
       the coefficient ``refraction``. 0 for straight rays.
+    * ``limits[L_OCCLUSION]``: 1 for visibility checks. In this mode the
+      distances after the fixed fields replace ``L_T_MAX`` for each ray.
     """
     center, radius = terrain.bounding_sphere()
-    limits = np.empty(N_LIMITS)
+    limits = np.empty(N_LIMITS + (0 if occlusion_distances is None else len(occlusion_distances)))
     limits[L_H_MIN] = terrain.h_min - BAND_MARGIN
     limits[L_H_MAX] = terrain.h_max + BAND_MARGIN
     limits[L_T_MAX] = math.inf if max_range is None else max_range
@@ -293,6 +297,9 @@ def make_ray_limits(
     limits[L_CENTER : L_CENTER + 3] = center
     limits[L_RADIUS] = radius + BAND_MARGIN
     limits[L_BEND] = refraction / EARTH_RADIUS
+    limits[L_OCCLUSION] = occlusion_distances is not None
+    if occlusion_distances is not None:
+        limits[N_LIMITS:] = occlusion_distances
 
     return limits
 
@@ -484,6 +491,12 @@ def trace_segment(
     j0 = min(max(index(math.ceil(min(x0, x1))) - 1 + col0, 0), cols - 1)
     j1 = min(max(index(math.floor(max(x0, x1))) + col0, 0), cols - 1)
 
+    # Along a shared edge the two sides overlap in t. A hole on one
+    # side can expose an earlier crossing on the side visited second.
+    shared_edge = (dx == 0.0 and j0 != j1) or (dy == 0.0 and i0 != i1)
+    best_t = real(1.0)
+    best_state = S_CONTINUE
+
     # The lowest level where these cells are in at most 2 x 2 nodes. The root
     # level has one node, so the loop always ends.
     level = 0
@@ -519,7 +532,7 @@ def trace_segment(
         yhi = real(min((i + 1) << k, rows) - row0)
 
         # Clip the segment to the footprint. Skip the node if the segment misses it.
-        ta, tb = clip_slab(x0, dx, xlo, xhi, 0.0, 1.0)
+        ta, tb = clip_slab(x0, dx, xlo, xhi, 0.0, best_t)
         ta, tb = clip_slab(y0, dy, ylo, yhi, ta, tb)
         if ta > tb:
             continue
@@ -546,19 +559,30 @@ def trace_segment(
             # Do the exact test on the bilinear patch. The footprint corner
             # (xlo, ylo) is the cell corner.
             t = bilinear_hit(h00, h10, h01, h11, x0 - xlo, y0 - ylo, z0, dx, dy, dz, curve, ta, tb)
-            if t >= 0.0:
-                return t, S_HIT
+            if t == NO_HIT:
+                continue
+            state = S_HIT
             if t == BELOW:
                 # The parameter tr where the segment comes into the raster.
                 # The steps are the same as for a node, so tr is exactly ta
                 # when this cell is the first one on the segment.
                 tr, _ = clip_slab(x0, dx, real(0 - col0), real(cols - col0), 0.0, 1.0)
                 tr, _ = clip_slab(y0, dy, real(0 - row0), real(rows - row0), tr, 1.0)
+                t = ta
                 if ta > tr:
-                    return ta, S_HOLE  # the cell before this one has no data
-                if ta > 0.0:
-                    return ta, S_OUTSIDE  # it came in through the raster edge
-                return ta, S_UNDERGROUND  # the segment starts here
+                    state = S_HOLE  # the cell before this one has no data
+                elif ta > 0.0:
+                    state = S_OUTSIDE  # it came in through the raster edge
+                else:
+                    state = S_UNDERGROUND  # the segment starts here
+
+            if not shared_edge:
+                return t, state
+            # Subsequent nodes are clipped to best_t. Prefer a known hit
+            # over a below-surface report at the same parameter.
+            if t < best_t or best_state != S_HIT:
+                best_t = t
+                best_state = state
             continue
 
         # Skip the node if the segment is above its highest terrain.
@@ -566,8 +590,8 @@ def trace_segment(
             continue
 
         # Push the children far-to-near, so the near child pops first. n = 3
-        # is the near child and n = 0 is the far child. A straight segment
-        # crosses at most one of the other two, so their order has no effect.
+        # is the near child and n = 0 is the far child. Only a segment
+        # along a shared edge can traverse both of the other two.
         child_rows = shp[k - 1, 0]
         child_cols = shp[k - 1, 1]
         for n in range(4):
@@ -579,6 +603,8 @@ def trace_segment(
                 stack[sp, 2] = cj
                 sp += 1
 
+    if best_state != S_CONTINUE:
+        return best_t, best_state
     return real(0.0), S_CONTINUE
 
 
@@ -852,7 +878,7 @@ def clip_ray(
     # A sightline can cross the bottom in a hole or outside the map and
     # later enter a valid cell underground. The sphere encloses only the
     # height band. Neither bound is safe below it.
-    if limits.shape[0] > N_LIMITS:
+    if limits[L_OCCLUSION] != 0.0:
         if bend > 0.0 or (bottom_in < t1 and bottom_out > t0):
             return t0, t1, t1
     elif bottom_in > 0.0 and bottom_in < t1:
@@ -1244,7 +1270,7 @@ def trace_ray(
     dy = dirs[r, 1]
     dz = dirs[r, 2]
     t_max = limits[L_T_MAX]
-    if limits.shape[0] > N_LIMITS:
+    if limits[L_OCCLUSION] != 0.0:
         t_max = limits[N_LIMITS + r]
     t, state, ex, ey, ez = trace_one(
         hgt, pyr, offs, shp, params, lut_x, lut_y, limits, t_max, ox, oy, oz, dx, dy, dz, stack

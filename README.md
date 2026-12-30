@@ -177,7 +177,9 @@ is available once all the posts it needs have been supplied.
 Each pixel center supplies one elevation sample, or *post*. pix2geo interpolates
 bilinearly between four neighboring posts. If any post is missing, the entire
 cell is a hole. Missing values include NaN, infinity, masked samples in NumPy
-arrays or raster files, and values matching `nodata`.
+arrays or raster files, and values matching `nodata`. A complete cell includes
+its edges and corners, even where it borders a hole. Height and normal queries
+prefer the cell below and to the right when it has data.
 
 A ray can pass over a hole. If it emerges below the terrain, the result is
 `HOLE`. Use `fill_nodata="interpolate"` to estimate missing elevations before
@@ -336,8 +338,9 @@ Numba functions, you must manually serialize these calls or use TBB or OpenMP.
    the block and all its children.
 5. At a single cell, the kernel reads the maximum from the four posts to avoid
    storing another grid. It solves a quadratic equation for the intersection
-   with the bilinear surface. The first hit is the nearest. Entering a cell
-   below the surface ends the search with a miss.
+   with the bilinear surface. When a segment follows a shared edge, the kernel
+   compares both sides to find the nearest crossing. Entering a cell below
+   the surface ends the search with a miss.
 6. The kernel evaluates the hit on the ECEF ray and converts it to latitude,
    longitude, and height.
 

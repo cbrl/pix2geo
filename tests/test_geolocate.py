@@ -208,6 +208,25 @@ def test_nodata_hole_is_transparent(backend_name):
     assert float(res.alt) == pytest.approx(1000.0, abs=0.01)
 
 
+@pytest.mark.parametrize("segment", [20.0, 500.0])
+@pytest.mark.parametrize("flip", [False, True])
+def test_shared_edge_next_to_hole(backend_name, segment, flip):
+    # The equator follows the common edge of two rows of cells. A hole in
+    # one row can make the walk see a later, underground cell first.
+    step = 0.0005
+    h = np.array([[np.nan, 0, 0, 0, 0], [0, 0, 0, 0, 0], [0, 0, 0, 100, -100]])
+    transform = Affine(step, 0, -0.5 * step, 0, -step, 1.5 * step)
+    terrain = Terrain.from_array(h[::-1] if flip else h, transform)
+    geo = Geolocator(terrain, backend_name, max_segment_length=segment)
+    origin = ecef_reference(0, 0.25 * step, 20)
+    target = ecef_reference(0, 0.75 * step, 0)
+    result = geo.rays_to_geo(origin, target - origin)
+    assert result.hit
+    assert float(result.range) == pytest.approx(np.linalg.norm(target - origin), abs=1e-3)
+    assert terrain.height_at(result.lat, result.lon) == 0
+    np.testing.assert_allclose(geo.hit_geometry(origin, result).normal, [0, 0, 1], atol=1e-6)
+
+
 def test_raster_with_one_cell(backend_name):
     # This raster has no quadtree level above its cell.
     h = np.array([[100.0, 110.0], [120.0, 130.0]])
