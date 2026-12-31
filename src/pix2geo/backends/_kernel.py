@@ -16,7 +16,7 @@ Algorithm
 ---------
 1. **Clip the ray.** Restrict the search to the terrain's elevation band
    and bounding sphere. Divide the remaining path into equal segments
-   (see :func:`make_ray_limits`).
+   (see :func:`~pix2geo._kernel_data.make_ray_limits`).
 2. **Map each segment to the grid.** Use two Bowring iterations to convert
    each endpoint from ECEF to geodetic coordinates. Map longitude and
    latitude to column and row. Interpolate both linearly within the segment.
@@ -50,39 +50,45 @@ curved paths. :func:`bend_to` computes the offset up to the first
 segment. Each subsequent segment adds a parabolic correction that
 partly offsets Earth's curvature.
 
-Grid mapping
-------------
-:func:`make_grid_params` packs the mapping into a float64 vector.
-
-* ``params[P_AFFINE:P_AFFINE + 6]``: affine ``(A, B, C, D, E, F)`` from
-  (lon, lat) in degrees to fractional indices ``u = A*lon + B*lat + C`` and
-  ``v = D*lon + E*lat + F``.
-* ``params[P_WRAP]``: center longitude for wrap-around, or NaN for no wrap.
-* ``params[P_MODE]``: ``MODE_AFFINE`` when ``(u, v)`` are grid coordinates.
-  ``MODE_LUT`` when ``(u, v)`` address the lookup tables ``lut_x`` and
-  ``lut_y``, which hold grid coordinates on a regular lon/lat lattice (for
-  projected CRSs). The tables end a little beyond the raster. The kernel cuts a
-  segment that crosses their border, and walks only the inner part.
-* ``params[P_POLE]``: 0 when the lookup table lattice is regular in lon/lat. 1
-  or -1 when it is regular in the polar plane of the north or south pole (see
-  :func:`~pix2geo._geodesy.polar_plane`), which has no singularity at the pole.
-  The affine then maps from polar plane coordinates in place of (lon, lat).
-* ``params[P_A]``, ``params[P_B]``, ``params[P_E2]``, ``params[P_EP2]``:
-  ellipsoid semi-major and semi-minor axes, and first and second
-  eccentricity squared. Precompute all four to avoid deriving ``b``
-  and ``ep2`` at every point.
+See :mod:`pix2geo._kernel_data` for the packed arrays and grid mapping.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 from types import FunctionType
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, TypeVar
 
 import numpy as np
 
-from .._geodesy import WGS84_A, WGS84_B, WGS84_E2, WGS84_EP2
+from .._kernel_data import (
+    L_BEND,
+    L_CENTER,
+    L_H_MAX,
+    L_H_MIN,
+    L_OCCLUSION,
+    L_RADIUS,
+    L_SEGMENT,
+    L_T_MAX,
+    MODE_AFFINE,
+    N_LIMITS,
+    N_OUT,
+    O_H,
+    O_LAT,
+    O_LON,
+    O_STATUS,
+    O_T,
+    P_A,
+    P_AFFINE,
+    P_B,
+    P_E2,
+    P_EP2,
+    P_MODE,
+    P_POLE,
+    P_WRAP,
+    TerrainArrays,
+)
 from .._refraction import (
     AIR_MAX_STEPS,
     AIR_SCALE,
@@ -176,46 +182,16 @@ class Kernels(NamedTuple):
     clip_ray: Callable[..., tuple[float, float, float]]
     turn_rate: Callable[..., tuple[float, float, float, float]]
     bend_to: Callable[..., tuple[float, ...]]
+    bend_step: Callable[..., tuple[float, ...]]
+    split_at_wrap: Callable[..., tuple[float, ...]]
+    trace_piece: Callable[..., tuple[float, int]]
     trace_one: Callable[..., tuple[float, int, float, float, float]]
     trace_ray: Callable[..., None]
     trace_rays: TraceRaysKernel
 
 
-# Layout of the ``params`` vector.
-P_AFFINE = 0
-P_WRAP = 6
-P_MODE = 7
-P_A = 8
-P_B = 9
-P_E2 = 10
-P_EP2 = 11
-P_POLE = 12
-N_PARAMS = 13
-
-MODE_AFFINE = 0.0
-MODE_LUT = 1.0
-
-# Layout of the ``limits`` vector.
-L_H_MIN = 0
-L_H_MAX = 1
-L_T_MAX = 2
-L_SEGMENT = 3
-L_CENTER = 4
-L_RADIUS = 7
-L_BEND = 8
-L_OCCLUSION = 9
-N_LIMITS = 10  # For occlusion only, limits[N_LIMITS + r] holds the distance to target r.
-
 #: Variables that start with this value are float64 on the GPU. A literal is not.
 ZERO: float = np.float64(0.0)
-
-# Layout of the rows of the output array.
-O_T = 0
-O_LAT = 1
-O_LON = 2
-O_H = 3
-O_STATUS = 4
-N_OUT = 5
 
 # The ray states as plain integers, because cupyx.jit cannot compile an enum.
 S_INVALID = int(RayStatus.INVALID)
@@ -240,69 +216,6 @@ BELOW = -2.0
 SURFACE_TOL = 0.01
 SURFACE_TOL_RELIEF = 1e-3
 
-#: The height band of the terrain grows by this margin (meters) on each side.
-#: It covers the difference between a grown ellipsoid and a surface of
-#: constant height (less than 3 cm below 20 km).
-BAND_MARGIN = 1.0
-
-
-def make_grid_params(
-    affine: Sequence[float],
-    wrap_center: float | None = None,
-    use_lut: bool = False,
-    pole: int = 0,
-) -> GridParams:
-    """Pack the (lon, lat) to grid mapping into the ``params`` vector."""
-    params = np.empty(N_PARAMS)
-    params[P_AFFINE : P_AFFINE + 6] = affine
-    params[P_WRAP] = np.nan if wrap_center is None else wrap_center
-    params[P_MODE] = MODE_LUT if use_lut else MODE_AFFINE
-    params[P_A] = WGS84_A
-    params[P_B] = WGS84_B
-    params[P_E2] = WGS84_E2
-    params[P_EP2] = WGS84_EP2
-    params[P_POLE] = pole
-    return params
-
-
-def make_ray_limits(
-    terrain: Terrain,
-    max_range: float | None,
-    max_segment_length: float,
-    refraction: float = 0.0,
-    occlusion_distances: FloatArray | None = None,
-) -> RayLimits:
-    """Pack the ray clip settings into the ``limits`` vector.
-
-    * ``limits[L_H_MIN]``, ``limits[L_H_MAX]``: the height band of the
-      terrain, with :data:`BAND_MARGIN`. The kernel clips each ray to it.
-    * ``limits[L_T_MAX]``: the largest ray parameter (``max_range``), or
-      infinity for no limit.
-    * ``limits[L_SEGMENT]``: the longest segment (``max_segment_length``).
-    * ``limits[L_CENTER:L_CENTER + 3]``, ``limits[L_RADIUS]``: the sphere around
-      the terrain (:meth:`~pix2geo.terrain.Terrain.bounding_sphere`), with
-      :data:`BAND_MARGIN`. No point outside it is over the raster and in the
-      height band.
-    * ``limits[L_BEND]``: the curvature (1/m) of a horizontal ray at sea level, from
-      the coefficient ``refraction``. 0 for straight rays.
-    * ``limits[L_OCCLUSION]``: 1 for visibility checks. In this mode the
-      distances after the fixed fields replace ``L_T_MAX`` for each ray.
-    """
-    center, radius = terrain.bounding_sphere()
-    limits = np.empty(N_LIMITS + (0 if occlusion_distances is None else len(occlusion_distances)))
-    limits[L_H_MIN] = terrain.h_min - BAND_MARGIN
-    limits[L_H_MAX] = terrain.h_max + BAND_MARGIN
-    limits[L_T_MAX] = math.inf if max_range is None else max_range
-    limits[L_SEGMENT] = max_segment_length
-    limits[L_CENTER : L_CENTER + 3] = center
-    limits[L_RADIUS] = radius + BAND_MARGIN
-    limits[L_BEND] = refraction / EARTH_RADIUS
-    limits[L_OCCLUSION] = occlusion_distances is not None
-    if occlusion_distances is not None:
-        limits[N_LIMITS:] = occlusion_distances
-
-    return limits
-
 
 def stack_size(num_levels: int) -> int:
     """Bound the number of stack entries for depth-first traversal.
@@ -322,13 +235,9 @@ def run_cpu_kernel(
     limits: RayLimits,
 ) -> FloatArray:
     """Call a CPU ``trace_rays`` kernel for one ray batch and return its ``(N_OUT, n)`` output."""
-    params, lut_x, lut_y = terrain.grid_mapping()
-    pyr = terrain.pyramid
+    arrays = TerrainArrays.from_terrain(terrain)
     out = np.empty((N_OUT, len(dirs)))
-    trace_rays(
-        terrain.heights, pyr.data, pyr.offsets, pyr.shapes, params, lut_x, lut_y,
-        limits, orig, dirs, out,
-    )  # fmt: skip
+    trace_rays(*arrays, limits, orig, dirs, out)
 
     return out
 
@@ -1007,6 +916,126 @@ def bend_to(
     return ex, ey, ez, gx, gy, gz
 
 
+def bend_step(
+    x: float,
+    y: float,
+    z: float,
+    dx: float,
+    dy: float,
+    dz: float,
+    gx: float,
+    gy: float,
+    gz: float,
+    wx: float,
+    wy: float,
+    wz: float,
+    step: float,
+    first: bool,
+    bend: float,
+    params: GridParams,
+) -> tuple[float, float, float, float, float, float, float]:
+    # Use the same Runge-Kutta-Nystrom weights as bend_to. Split
+    # the velocity update around the chord slope (gx, gy, gz),
+    # which also interpolates the offset at a hit. Finish the
+    # previous step with the rate at this shared endpoint.
+    rx, ry, rz, _ = turn_rate(x, y, z, dx, dy, dz, bend, params)
+    if not first:
+        gx = gx + step / 6.0 * (2.0 * wx + rx)
+        gy = gy + step / 6.0 * (2.0 * wy + ry)
+        gz = gz + step / 6.0 * (2.0 * wz + rz)
+    wx, wy, wz, sink = turn_rate(
+        x + 0.5 * step * (dx + gx + 0.25 * step * rx),
+        y + 0.5 * step * (dy + gy + 0.25 * step * ry),
+        z + 0.5 * step * (dz + gz + 0.25 * step * rz),
+        dx, dy, dz, bend, params,
+    )  # fmt: skip
+    gx = gx + step / 6.0 * (rx + 2.0 * wx)
+    gy = gy + step / 6.0 * (ry + 2.0 * wy)
+    gz = gz + step / 6.0 * (rz + 2.0 * wz)
+    return gx, gy, gz, wx, wy, wz, sink
+
+
+def split_at_wrap(
+    ta: float,
+    au: float,
+    av: float,
+    alon: float,
+    tb: float,
+    bu: float,
+    bv: float,
+    blon: float,
+    params: GridParams,
+) -> tuple[float, float, float, float, float]:
+    # The first piece ends at (seam_u, seam_v). Subtract (du, dv) for the
+    # start of the second. Rotated rasters can shift along both axes.
+    shift = np.float64(360.0) if blon < alon else np.float64(-360.0)
+    edge = params[P_WRAP] + 0.5 * shift
+    span = blon - alon + shift
+    f = (edge - alon) / span if span != 0.0 else ZERO
+    f = min(max(f, ZERO), np.float64(1.0))
+    du = params[P_AFFINE] * shift
+    dv = params[P_AFFINE + 3] * shift
+    seam_t = ta + f * (tb - ta)
+    seam_u = au + f * (bu - au + du)
+    seam_v = av + f * (bv - av + dv)
+    return seam_t, seam_u, seam_v, du, dv
+
+
+def trace_piece(
+    hgt: HeightGrid,
+    pyr: PyramidData,
+    offs: LevelOffsets,
+    shp: LevelShapes,
+    tp: float,
+    px: float,
+    py: float,
+    pz: float,
+    tq: float,
+    qx: float,
+    qy: float,
+    qz: float,
+    radius: float,
+    sink: float,
+    stack: NodeStack,
+) -> tuple[float, int]:
+    # Trace a continuous piece after clipping to the lookup tables.
+    # Convert the local fraction back to the original ray parameter.
+    # Reject pieces outside the tables or entirely beyond one raster
+    # edge before converting traversal indices to int32 on the GPU.
+    rows = shp[0, 0]
+    cols = shp[0, 1]
+    if not (
+        math.isfinite(px + py) and math.isfinite(qx + qy)
+        and (px >= 0.0 or qx >= 0.0) and (px <= cols or qx <= cols)
+        and (py >= 0.0 or qy >= 0.0) and (py <= rows or qy <= rows)
+    ):  # fmt: skip
+        return ZERO, S_CONTINUE
+
+    # The walk uses grid coordinates relative to the grid point next
+    # to the segment start, in the number types of the walk.
+    col0 = index(px)
+    row0 = index(py)
+
+    # The height of a straight line above a sphere of radius R is
+    # almost a parabola. Its second derivative is the square of the
+    # horizontal speed, divided by the distance from the center. The
+    # air makes it smaller.
+    length = tq - tp
+    rise = qz - pz
+    curve = 0.5 * (length * length - rise * rise) / (radius + pz)
+    curve = curve - 0.5 * length * length * sink
+    t, state = trace_segment(
+        hgt, pyr, offs, shp, row0, col0,
+        real(px - col0), real(py - row0), real(pz),
+        real(qx - col0), real(qy - row0), real(qz),
+        real(curve), stack,
+    )  # fmt: skip
+
+    if state == S_CONTINUE:
+        return ZERO, S_CONTINUE
+    return tp + t * length, state
+
+
 def trace_one(
     hgt: HeightGrid,
     pyr: PyramidData,
@@ -1070,13 +1099,9 @@ def trace_one(
         return math.nan, S_SKY, ex, ey, ez
     nseg = int((t_end - t_start) / limits[L_SEGMENT]) + 1
 
-    # The raster size in cells, and the mean radius of the ellipsoid.
-    rows = shp[0, 0]
-    cols = shp[0, 1]
-    radius = 0.5 * (params[P_A] + params[P_B])
-
     # Table and grid coordinates of the start of the first segment. Each segment
     # end is the start of the next segment, so each point converts only once.
+    radius = 0.5 * (params[P_A] + params[P_B])
     step = (t_end - t_start) / nseg
     ta = t_start
     if bend > 0.0 and ta > t_air:
@@ -1095,24 +1120,9 @@ def trace_one(
 
     for k in range(nseg):
         if bend > 0.0:
-            # Use the same Runge-Kutta-Nystrom weights as bend_to. Split
-            # the velocity update around the chord slope (gx, gy, gz),
-            # which also interpolates the offset at a hit. Finish the
-            # previous step with the rate at this shared endpoint.
-            rx, ry, rz, _ = turn_rate(x, y, z, dx, dy, dz, bend, params)
-            if k > 0:
-                gx = gx + step / 6.0 * (2.0 * wx + rx)
-                gy = gy + step / 6.0 * (2.0 * wy + ry)
-                gz = gz + step / 6.0 * (2.0 * wz + rz)
-            wx, wy, wz, sink = turn_rate(
-                x + 0.5 * step * (dx + gx + 0.25 * step * rx),
-                y + 0.5 * step * (dy + gy + 0.25 * step * ry),
-                z + 0.5 * step * (dz + gz + 0.25 * step * rz),
-                dx, dy, dz, bend, params,
-            )  # fmt: skip
-            gx = gx + step / 6.0 * (rx + 2.0 * wx)
-            gy = gy + step / 6.0 * (ry + 2.0 * wy)
-            gz = gz + step / 6.0 * (rz + 2.0 * wz)
+            gx, gy, gz, wx, wy, wz, sink = bend_step(
+                x, y, z, dx, dy, dz, gx, gy, gz, wx, wy, wz, step, k == 0, bend, params
+            )
         ex = ex + step * gx
         ey = ey + step * gy
         ez = ez + step * gz
@@ -1127,7 +1137,6 @@ def trace_one(
 
         # A jump in wrapped longitude crosses the meridian opposite the
         # raster center. Walk to that edge, then resume at the other edge.
-        # Unwrap in table space so rotated grids shift along both axes.
         parts = 1
         seam_t = ZERO
         seam_u = ZERO
@@ -1137,16 +1146,9 @@ def trace_one(
         dv = ZERO
         if blon - alon > 180.0 or alon - blon > 180.0:
             parts = 2
-            shift = np.float64(360.0) if blon < alon else np.float64(-360.0)
-            edge = params[P_WRAP] + 0.5 * shift
-            span = blon - alon + shift
-            f = (edge - alon) / span if span != 0.0 else ZERO
-            f = min(max(f, ZERO), np.float64(1.0))
-            du = params[P_AFFINE] * shift
-            dv = params[P_AFFINE + 3] * shift
-            seam_t = ta + f * (tb - ta)
-            seam_u = au + f * (bu - au + du)
-            seam_v = av + f * (bv - av + dv)
+            seam_t, seam_u, seam_v, du, dv = split_at_wrap(
+                ta, au, av, alon, tb, bu, bv, blon, params
+            )
             # Evaluate the bent ray at the split to preserve its height.
             s = seam_t - tb
             c = 0.5 * s * (seam_t - ta)
@@ -1171,54 +1173,26 @@ def trace_one(
                     continue
 
             if not (math.isfinite(px + py) and math.isfinite(qx + qy)):
-                # Clip only this continuous piece to the lookup tables.
+                # Only a piece with an unmapped endpoint needs the ECEF chord.
                 tp, px, py, pz, tq, qx, qy, qz = cut_at_table(
                     ox + ex - tb * gx, oy + ey - tb * gy, oz + ez - tb * gz,
                     dx + gx, dy + gy, dz + gz,
                     tp, tq, pu, pv, qu, qv, params, lut_x, lut_y,
                 )  # fmt: skip
 
-            # Reject segments outside the lookup table or entirely beyond
-            # one raster edge. This keeps traversal indices within int32.
-            finite = math.isfinite(px + py) and math.isfinite(qx + qy)
-            overlaps = (
-                (px >= 0.0 or qx >= 0.0) and (px <= cols or qx <= cols)
-                and (py >= 0.0 or qy >= 0.0) and (py <= rows or qy <= rows)
-            )  # fmt: skip
-            if finite and overlaps:
-                # The walk uses grid coordinates relative to the grid point next
-                # to the segment start, in the number types of the walk.
-                col0 = index(px)
-                row0 = index(py)
-
-                # The height of a straight line above a sphere of radius R is
-                # almost a parabola. Its second derivative is the square of the
-                # horizontal speed, divided by the distance from the center. The
-                # air makes it smaller.
-                length = tq - tp
-                rise = qz - pz
-                curve = 0.5 * (length * length - rise * rise) / (radius + pz)
-                curve = curve - 0.5 * length * length * sink
-                t, state = trace_segment(
-                    hgt, pyr, offs, shp, row0, col0,
-                    real(px - col0), real(py - row0), real(pz),
-                    real(qx - col0), real(qy - row0), real(qz),
-                    real(curve), stack,
+            t_stop, state = trace_piece(
+                hgt, pyr, offs, shp, tp, px, py, pz, tq, qx, qy, qz, radius, sink, stack
+            )
+            if state != S_CONTINUE:
+                # Only the first piece can start underground at the camera.
+                if state == S_UNDERGROUND and (k > 0 or part > 0):
+                    state = S_HOLE
+                s = t_stop - tb
+                c = 0.5 * s * (t_stop - ta)
+                return (
+                    t_stop, state,
+                    ex + s * gx + c * wx, ey + s * gy + c * wy, ez + s * gz + c * wz,
                 )  # fmt: skip
-
-                # Convert the segment fraction to the ray parameter. Only the
-                # first segment can start underground at the camera. A later
-                # segment that starts below terrain has just left a hole.
-                if state != S_CONTINUE:
-                    if state == S_UNDERGROUND and (k > 0 or part > 0):
-                        state = S_HOLE
-                    t_stop = tp + t * (tq - tp)
-                    s = t_stop - tb
-                    c = 0.5 * s * (t_stop - ta)
-                    return (
-                        t_stop, state,
-                        ex + s * gx + c * wx, ey + s * gy + c * wy, ez + s * gz + c * wz,
-                    )  # fmt: skip
 
         ta = tb
         au = bu
@@ -1230,6 +1204,8 @@ def trace_one(
 
     # Classify the miss from the endpoint. Leaving the sphere implies
     # leaving the raster. NaN coordinates also fail the bounds check.
+    rows = shp[0, 0]
+    cols = shp[0, 1]
     if t_end < t_band or not (ax >= 0.0 and ax <= cols and ay >= 0.0 and ay <= rows):
         return math.nan, S_OUTSIDE, ex, ey, ez
     if t_end == t_max:

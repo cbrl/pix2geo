@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from affine import Affine
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 
 from conftest import (
     LAT0,
@@ -17,6 +17,9 @@ from conftest import (
     write_geotiff,
 )
 from pix2geo import ConstantGeoid, HeightPyramid, RasterGeoid, Terrain
+from pix2geo._grid import _GridGeometry
+from pix2geo._kernel_data import P_POLE
+from pix2geo._raster import _Axis, _plan_mosaic, _Tile
 
 
 def test_pyramid_is_max_quadtree():
@@ -336,6 +339,28 @@ def test_from_files_with_different_spacings(tmp_path, order):
     np.testing.assert_allclose(t.height_at(lat, lon), expected, rtol=0, atol=0.01)
 
 
+def test_mosaic_plan_without_datasets():
+    # The fine tile sets the output resolution. Two coarse tiles meet
+    # inside the requested window, with the fine tile between them in order.
+    y = _Axis(10, -2, 5)
+    tiles = [
+        _Tile(_Axis(0, 2, 3), y, 0),
+        _Tile(_Axis(0, 1, 10), _Axis(10, -1, 10), 1),
+        _Tile(_Axis(6, 2, 2), y, 2),
+    ]
+    plan = _plan_mosaic(tiles, (3, 3, 7, 7))
+    assert plan.shape == (6, 6)
+    assert plan.transform == Affine(1, 0, 2, 0, -1, 8)
+    coarse, fine = plan.groups
+    assert fine.priority == 1 and fine.samples is None
+    assert fine.reads[0].window == (2, 2, 6, 6)
+    assert coarse.priority is None
+    assert coarse.samples == (_Axis(0.75, 0.5, 6),) * 2
+    assert [read.order for read in coarse.reads] == [0, 2]
+    assert coarse.reads[1].window == (0, 0, 2, 5)
+    assert coarse.reads[1].region == (slice(0, 5), slice(3, 5))
+
+
 def test_mosaic_preserves_source_order(tmp_path):
     tr = Affine(0.01, 0, 0, 0, -0.01, 1)
     h = np.full((10, 10), 100, np.float32)
@@ -392,6 +417,19 @@ def test_from_files_resampling_keeps_holes(tmp_path):
     assert np.isnan(one.height_at(lat, lon)).all()
 
 
+def test_geometry_without_elevations():
+    geometry = _GridGeometry((30, 50), utm_transform(30, 50, 10), CRS.from_epsg(32613))
+    x, y = np.array([1, 25, 48]), np.array([1, 15, 28])
+    lon, lat = geometry.grid_to_lonlat(x, y)
+    np.testing.assert_allclose(geometry.lonlat_to_grid(lon, lat), (x, y), atol=1e-8)
+    params, lut_x, lut_y = geometry.grid_mapping(lut_step=5, lut_max_size=9)
+    assert lut_x.shape == lut_y.shape == (7, 9)
+    assert all(not a.flags.writeable for a in (params, lut_x, lut_y))
+    center, radius = geometry.bounding_sphere(-100, 1000)
+    points = ecef_reference(lat, lon, [-100, 500, 1000])
+    assert np.all(np.linalg.norm(points - center, axis=-1) <= radius)
+
+
 def test_bounds_of_a_raster_that_holds_a_pole():
     w, s, e, n = polar_terrain(200).bounds_wgs84()
     assert (w, e, n) == (-180.0, 180.0, 90.0) and 89.8 < s < 89.9
@@ -403,7 +441,8 @@ def test_cylindrical_raster_at_a_pole_uses_the_lonlat_lattice():
     # The pole is a line in this CRS (EASE-Grid 2.0 Global), not a point.
     h = np.full((100, 100), 10.0, np.float32)
     t = Terrain.from_array(h, Affine(1000, 0, 0, 0, -1000, 7314540), "EPSG:6933")
-    assert t._lattice_pole(np.array([80.0, 89.9])) == 0
+    params, _, _ = t.grid_mapping()
+    assert params[P_POLE] == 0
 
 
 @pytest.mark.parametrize("make", ["wgs84", "utm", "pole", "near_pole", "antimeridian", "global"])
@@ -421,6 +460,7 @@ def test_bounding_sphere_holds_the_terrain(make, hills_terrain):
         "global": lambda: wgs84(180, 360, 1.0, -180.0, 90.0),
     }[make]()
     center, radius = ter.bounding_sphere()
+    assert not center.flags.writeable
 
     # Random points over the raster and its corners, at the lowest and highest terrain.
     rng = np.random.default_rng(2)

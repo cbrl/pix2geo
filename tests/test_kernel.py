@@ -3,6 +3,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -16,6 +17,7 @@ from pix2geo import (
     Geolocator,
     RayStatus,
     Terrain,
+    _kernel_data,
     available_backends,
     ray_ellipsoid_intersection,
 )
@@ -55,9 +57,9 @@ def test_kernel_grid_mapping_matches_pyproj(make, hills_terrain):
         "near_pole": lambda: polar_terrain(200, spacing=1000.0, center=(150e3, -60e3)),
     }[make]()
     params, lut_x, lut_y = ter.grid_mapping()
-    mode = _kernel.MODE_AFFINE if make == "wgs84" else _kernel.MODE_LUT
-    assert params[_kernel.P_MODE] == mode
-    assert params[_kernel.P_POLE] == (1 if "pole" in make else 0)
+    mode = _kernel_data.MODE_AFFINE if make == "wgs84" else _kernel_data.MODE_LUT
+    assert params[_kernel_data.P_MODE] == mode
+    assert params[_kernel_data.P_POLE] == (1 if "pole" in make else 0)
     rng = np.random.default_rng(9)
     gx = rng.uniform(0, ter.shape[1] - 1, 500)
     gy = rng.uniform(0, ter.shape[0] - 1, 500)
@@ -379,6 +381,27 @@ def test_kernel_ellipsoid_hits_match_numpy():
             kn, kf = kernels.ellipsoid_hits(*o[i], *d[i], WGS84_A + h, WGS84_B + h, 0.0)
             assert kn == pytest.approx(near[i], rel=1e-9, abs=1e-6, nan_ok=True)
             assert kf == pytest.approx(far[i], rel=1e-9, abs=1e-6, nan_ok=True)
+
+
+@pytest.mark.skipif("cupy" not in available_backends(), reason="needs the CuPy backend")
+def test_cupy_terrain_cache_is_per_device(monkeypatch):
+    from pix2geo.backends import cupy_backend
+
+    # Simulate a device switch on a single GPU while doing real uploads.
+    cp = cupy_backend.cp
+    device = SimpleNamespace(id=0)
+    fake_cuda = SimpleNamespace(Device=lambda: device)
+    monkeypatch.setattr(cupy_backend, "cp", SimpleNamespace(cuda=fake_cuda, asarray=cp.asarray))
+    terrain = utm_terrain(30)
+    first = cupy_backend._device_terrain(terrain)
+    device.id = 1
+    second = cupy_backend._device_terrain(terrain)
+    assert second is not first
+    assert cupy_backend._device_terrain(terrain) is second
+    device.id = 0
+    assert cupy_backend._device_terrain(terrain) is first
+    for host, gpu in zip(_kernel_data.TerrainArrays.from_terrain(terrain), first):
+        np.testing.assert_array_equal(host, cp.asnumpy(gpu))
 
 
 @pytest.mark.skipif("cupy" not in available_backends(), reason="needs the CuPy backend")

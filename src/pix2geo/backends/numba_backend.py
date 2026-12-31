@@ -14,16 +14,27 @@ from typing import TYPE_CHECKING, Any, cast
 import numba
 
 from .._typing import FloatArray, RayLimits
-from ._kernel import Decorator, build_kernels, run_cpu_kernel
+from ._kernel import _F, Decorator, build_kernels, run_cpu_kernel
 
 if TYPE_CHECKING:
     from ..terrain import Terrain
+
+
+def _compile(func: _F) -> _F:
+    # Keep these steps in the per-segment loop. A separate call for each
+    # piece adds measurable overhead on long, shallow rays.
+    inline = func.__name__ in ("bend_step", "split_at_wrap", "trace_piece")
+    jit = cast(
+        Decorator, numba.njit(cache=True, nogil=True, inline="always" if inline else "never")
+    )
+    return jit(func)
+
 
 # Numba checks only the date and the size of _kernel.py before it uses the
 # cache. Delete the .nbi and .nbc files when making outside changes that affect
 # the kernel.
 kernels = build_kernels(
-    cast(Decorator, numba.njit(cache=True, nogil=True)),
+    _compile,
     cast(Decorator, numba.njit(cache=True, nogil=True, parallel=True)),
     cast(Callable[[int], Iterable[int]], numba.prange),
 )

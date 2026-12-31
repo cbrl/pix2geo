@@ -32,17 +32,9 @@ import cupy as cp
 import numpy as np
 from cupyx import jit
 
+from .._kernel_data import N_LIMITS, N_OUT, N_PARAMS, TerrainArrays
 from .._typing import FloatArray, RayLimits
-from ._kernel import (
-    _F,
-    N_LIMITS,
-    N_OUT,
-    N_PARAMS,
-    Decorator,
-    KernelMath,
-    build_kernels,
-    stack_size,
-)
+from ._kernel import _F, Decorator, KernelMath, build_kernels, stack_size
 
 if TYPE_CHECKING:
     from ..terrain import Terrain
@@ -141,7 +133,7 @@ def _resident_threads(device_id: int) -> int:
 
 
 def _launch(
-    dev: dict[str, cp.ndarray],
+    dev: tuple[cp.ndarray, ...],
     num_levels: int,
     orig: FloatArray,
     dirs: FloatArray,
@@ -161,9 +153,7 @@ def _launch(
         (blocks,),
         (BLOCK,),
         (
-            dev["hgt"], dev["pyr"], dev["offs"], dev["shp"], dev["params"],
-            dev["lut_x"], dev["lut_y"], cp.asarray(limits),
-            cp.asarray(orig), cp.asarray(dirs),
+            *dev, cp.asarray(limits), cp.asarray(orig), cp.asarray(dirs),
             _stacks(blocks * BLOCK, num_levels), out,
         ),
     )  # fmt: skip
@@ -180,37 +170,34 @@ def check_usable() -> None:
     if cp.cuda.runtime.getDeviceCount() < 1:
         raise RuntimeError("no CUDA device is present")
 
-    dev = {
-        "hgt": cp.zeros((2, 2), dtype=cp.float32),
-        "pyr": cp.zeros(1, dtype=cp.float32),
-        "offs": cp.zeros(1, dtype=cp.int64),
-        "shp": cp.ones((1, 2), dtype=cp.int32),
-        "params": cp.zeros(N_PARAMS),
-        "lut_x": cp.zeros((2, 2)),
-        "lut_y": cp.zeros((2, 2)),
-    }
+    probe = TerrainArrays(
+        heights=np.zeros((2, 2), dtype=np.float32),
+        pyramid=np.zeros(1, dtype=np.float32),
+        offsets=np.zeros(1, dtype=np.int64),
+        shapes=np.ones((1, 2), dtype=np.int64),
+        params=np.zeros(N_PARAMS),
+        lut_x=np.zeros((2, 2)),
+        lut_y=np.zeros((2, 2)),
+    )
     one_ray = np.zeros((1, 3))
     with _LOCK:
-        _launch(dev, 1, one_ray, one_ray, np.zeros(N_LIMITS))
+        _launch(_upload(probe), 1, one_ray, one_ray, np.zeros(N_LIMITS))
         cp.cuda.Device().synchronize()
 
 
-def _device_terrain(terrain: Terrain) -> dict[str, cp.ndarray]:
-    """The terrain arrays on the GPU. They upload once for each terrain."""
-    cached = terrain._device_cache.get("cupy")
+def _upload(arrays: TerrainArrays) -> tuple[cp.ndarray, ...]:
+    """Only the traversal dimensions use narrower integers on the GPU."""
+    upload = arrays._replace(shapes=arrays.shapes.astype(np.int32))
+    return tuple(cp.asarray(array) for array in upload)
+
+
+def _device_terrain(terrain: Terrain) -> tuple[cp.ndarray, ...]:
+    """Upload the shared terrain arrays once per CUDA device."""
+    key = ("cupy", cp.cuda.Device().id)
+    cached = terrain._device_cache.get(key)
     if cached is None:
-        pyr = terrain.pyramid
-        params, lut_x, lut_y = terrain.grid_mapping()
-        cached = {
-            "hgt": cp.asarray(terrain.heights),
-            "pyr": cp.asarray(pyr.data),
-            "offs": cp.asarray(pyr.offsets),
-            "shp": cp.asarray(pyr.shapes, dtype=cp.int32),
-            "params": cp.asarray(params),
-            "lut_x": cp.asarray(lut_x),
-            "lut_y": cp.asarray(lut_y),
-        }
-        terrain._device_cache["cupy"] = cached
+        cached = _upload(TerrainArrays.from_terrain(terrain))
+        terrain._device_cache[key] = cached
 
     return cached
 

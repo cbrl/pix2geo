@@ -40,8 +40,8 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 
+from .._kernel_data import make_ray_limits
 from .._typing import ArrayLike, FloatArray, RayLimits
-from ._kernel import make_ray_limits
 
 if TYPE_CHECKING:
     from ..terrain import Terrain
