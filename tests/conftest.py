@@ -14,8 +14,8 @@ UTM = "EPSG:32613"  # UTM zone 13N, which contains (LAT0, LON0)
 _GEOCENTRIC = Transformer.from_crs("EPSG:4979", "EPSG:4978", always_xy=True)
 
 #: The largest range difference (m) of each backend from the Python backend.
-#: The CuPy backend walks the quadtree in float32, so its hits move slightly.
-BACKEND_ATOL = {"python": 1e-6, "numba": 1e-6, "cupy": 1e-2}
+#: The CUDA backend walks the quadtree in float32, so its hits move slightly.
+BACKEND_ATOL = {"python": 1e-6, "numba": 1e-6, "cuda": 1e-2}
 
 
 def ecef_reference(lat, lon, h):

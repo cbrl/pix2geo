@@ -18,9 +18,8 @@ dependencies = [
 
 [project.optional-dependencies]
 numba = ["numba>=0.57"]
-# CuPy has one wheel for each CUDA major version.
-cuda12 = ["cupy-cuda12x>=12"]
-cuda13 = ["cupy-cuda13x>=13.6"]
+cuda12 = ["numba-cuda-mlir[cu12]>=0.7"]
+cuda13 = ["numba-cuda-mlir[cu13]>=0.7"]
 test = ["pytest>=7"]
 dev = ["pix2geo[test]", "ruff>=0.6", "mypy>=1.10"]
 
@@ -75,6 +74,6 @@ warn_unused_ignores = true
 warn_return_any = false
 
 [[tool.mypy.overrides]]
-# No type information (affine, rasterio, scipy), or optional (cupy, cupyx, numba).
-module = ["affine.*", "cupy.*", "cupyx.*", "numba.*", "rasterio.*", "scipy.*"]
+# No type information or optional dependencies.
+module = ["affine.*", "numba.*", "rasterio.*", "scipy.*"]
 ignore_missing_imports = true

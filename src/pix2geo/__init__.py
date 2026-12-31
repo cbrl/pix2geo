@@ -13,7 +13,7 @@ Example
 """
 
 from ._geodesy import ray_ellipsoid_intersection
-from .backends import Backend, BackendUnavailableError, available_backends, get_backend
+from .backends import Backend, BackendUnavailableError, RayOutput, available_backends, get_backend
 from .camera import CameraIntrinsics, CameraModel
 from .geoid import ConstantGeoid, GeoidModel, PyprojGeoid, RasterGeoid, resolve_geoid
 from .geolocator import Geolocator, GeoResult, HitGeometry, pixel_to_geo
@@ -35,24 +35,21 @@ __all__ = [
     "RayStatus",
     "Terrain",
     "pixel_to_geo",
-
     # Orientation helpers
     "CAMERA_TO_BODY",
     "euler_rotation",
-
     # Geoid models
     "ConstantGeoid",
     "GeoidModel",
     "PyprojGeoid",
     "RasterGeoid",
     "resolve_geoid",
-
     # Backends
     "Backend",
     "BackendUnavailableError",
+    "RayOutput",
     "available_backends",
     "get_backend",
-
     # Building blocks
     "HeightPyramid",
     "ray_ellipsoid_intersection",

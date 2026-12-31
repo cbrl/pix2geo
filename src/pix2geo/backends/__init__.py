@@ -4,14 +4,14 @@ Backends
 --------
 ``"numba"``
     Multi-threaded CPU code compiled by Numba. Needs ``numba``.
-``"cupy"``
-    One CUDA thread per ray. Needs ``cupy`` and an NVIDIA GPU.
+``"cuda"``
+    One CUDA thread per ray. Needs ``numba-cuda-mlir`` and an NVIDIA GPU.
 ``"python"``
     The same algorithm in plain Python. Always available, but slow. Use it
     for a few rays or as a reference.
 ``"auto"``
-    Picks a backend for each call. Large batches go to CuPy when it is
-    usable. Other batches go to Numba, then CuPy, then Python.
+    Picks a backend for each call. Large batches go to CUDA when it is
+    usable. Other batches go to Numba, then CUDA, then Python.
 
 Backend selection
 -----------------
@@ -19,14 +19,14 @@ An explicit request for an unavailable backend raises
 :class:`BackendUnavailableError`. Inspect its ``__cause__`` for the original
 exception. Automatic selection skips backends that fail to load.
 
-Set ``PIX2GEO_DISABLE_NUMBA=1`` or ``PIX2GEO_DISABLE_CUPY=1`` to hide a
+Set ``PIX2GEO_DISABLE_NUMBA=1`` or ``PIX2GEO_DISABLE_CUDA=1`` to hide a
 backend, for example to test the fallback.
 
 Implementation
 --------------
 Each ``<name>_backend`` module implements ``trace_rays(terrain, orig, dirs,
 limits)`` and may define ``check_usable()`` to raise on initialization
-failure. Threads can share backends. CuPy and Numba's workqueue layer
+failure. Threads can share backends. CUDA and Numba's workqueue layer
 process one batch at a time.
 """
 
@@ -36,12 +36,12 @@ import importlib
 import os
 from functools import cache
 from types import ModuleType
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 
-from .._kernel_data import make_ray_limits
-from .._typing import ArrayLike, FloatArray, RayLimits
+from .._kernel_data import RayLimits, RayOutput, make_ray_limits
+from .._typing import ArrayLike, FloatArray
 
 if TYPE_CHECKING:
     from ..terrain import Terrain
@@ -50,20 +50,21 @@ __all__ = [
     "AutoBackend",
     "Backend",
     "BackendUnavailableError",
-    "CupyBackend",
+    "CudaBackend",
     "NumbaBackend",
     "PythonBackend",
+    "RayOutput",
     "available_backends",
     "get_backend",
 ]
 
 
 #: The available backend identifiers
-BackendChoice = Literal["auto", "numba", "cupy", "python"]
+BackendChoice = Literal["auto", "numba", "cuda", "python"]
 
 
 #: Backend names in the order of preference for small batches.
-_PREFERENCE: tuple[BackendChoice, ...] = ("numba", "cupy", "python")
+_PREFERENCE: tuple[BackendChoice, ...] = ("numba", "cuda", "python")
 
 
 def _disabled(name: str) -> bool:
@@ -114,7 +115,7 @@ class Backend:
         max_segment_length: float = 500.0,
         refraction: float = 0.0,
         occlusion_distances: ArrayLike | None = None,
-    ) -> FloatArray:
+    ) -> RayOutput:
         """Find the first terrain hit on each ray.
 
         Ray ``r`` is ``orig[r] + t * dirs[r]`` for ``t >= 0``, with unit
@@ -132,14 +133,9 @@ class Backend:
         this straight line. ``t`` is then the distance along the straight line. See
         :class:`~pix2geo.Geolocator`.
 
-        Returns a ``(5, n)`` array:
-
-        * Row 0: the ray parameter ``t`` where the ray stops. This is the first
-          hit, or the first point where a ray without a hit is known to be
-          below the surface. NaN when the ray stays above the surface.
-        * Rows 1 to 3: the latitude, longitude (degrees), and ellipsoidal height
-          of the hit point. NaN without a hit.
-        * Row 4: the :class:`~pix2geo.status.RayStatus` value.
+        Returns a :class:`~pix2geo.RayOutput` with one entry per ray. Check
+        ``status`` for a hit. A ray that enters mapped terrain below the
+        surface can have a finite stop parameter ``t`` even without a hit.
         """
         directions = np.ascontiguousarray(dirs, dtype=np.float64)
         targets = None
@@ -161,8 +157,8 @@ class Backend:
         orig: FloatArray,
         dirs: FloatArray,
         limits: RayLimits,
-    ) -> FloatArray:
-        """Subclass hook. The arrays are C-contiguous float64."""
+    ) -> RayOutput:
+        """Trace C-contiguous float64 inputs and return a fresh, writable RayOutput."""
         raise NotImplementedError
 
     def __repr__(self) -> str:
@@ -190,7 +186,7 @@ class _ModuleBackend(Backend):
         orig: FloatArray,
         dirs: FloatArray,
         limits: RayLimits,
-    ) -> FloatArray:
+    ) -> RayOutput:
         return self._module.trace_rays(terrain, orig, dirs, limits)
 
 
@@ -203,16 +199,16 @@ class NumbaBackend(_ModuleBackend):
     requirements = "numba: pip install numba"
 
 
-class CupyBackend(_ModuleBackend):
-    name = "cupy"
-    requirements = "cupy, an NVIDIA GPU, and a CUDA compiler"
+class CudaBackend(_ModuleBackend):
+    name = "cuda"
+    requirements = "numba-cuda-mlir, an NVIDIA GPU, and a CUDA toolkit with nvJitLink"
 
 
 class AutoBackend(Backend):
     """Select a backend for each batch.
 
     Below ``gpu_min_rays``, try Numba first so small calls can avoid CUDA
-    initialization. If Numba is unavailable, try CuPy before Python.
+    initialization. If Numba is unavailable, try CUDA before Python.
     """
 
     name = "auto"
@@ -222,11 +218,11 @@ class AutoBackend(Backend):
 
     def select(self, n_rays: int) -> Backend:
         """Return the preferred available backend for this batch size."""
-        if n_rays >= self.gpu_min_rays and _load("cupy") is not None:
-            return get_backend("cupy")
+        if n_rays >= self.gpu_min_rays and _load("cuda") is not None:
+            return get_backend("cuda")
 
         name = next(name for name in _PREFERENCE if _load(name) is not None)
-        return get_backend(cast(BackendChoice, name))
+        return get_backend(name)
 
     def _trace_rays(
         self,
@@ -234,19 +230,19 @@ class AutoBackend(Backend):
         orig: FloatArray,
         dirs: FloatArray,
         limits: RayLimits,
-    ) -> FloatArray:
+    ) -> RayOutput:
         return self.select(len(dirs))._trace_rays(terrain, orig, dirs, limits)
 
 
 _BACKENDS: dict[BackendChoice, type[Backend]] = {
     "auto": AutoBackend,
     "numba": NumbaBackend,
-    "cupy": CupyBackend,
+    "cuda": CudaBackend,
     "python": PythonBackend,
 }
 
 
-def available_backends() -> list[str]:
+def available_backends() -> list[BackendChoice]:
     """Names of the backends that work on this system, in order of preference."""
     return [name for name in _PREFERENCE if _load(name) is not None]
 
@@ -258,6 +254,6 @@ def get_backend(name: BackendChoice | Backend = "auto") -> Backend:
 
     cls = _BACKENDS.get(name)
     if cls is None:
-        raise ValueError(f"unknown backend {name!r}; use 'auto', 'numba', 'cupy' or 'python'")
+        raise ValueError(f"unknown backend {name!r}; use 'auto', 'numba', 'cuda' or 'python'")
 
     return cls()

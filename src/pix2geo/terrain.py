@@ -14,8 +14,9 @@ from pyproj import CRS
 
 from . import _raster
 from ._geodesy import geodetic_to_ecef, rotate_to_enu
-from ._grid import GridMapping, _GridGeometry
+from ._grid import _GridGeometry
 from ._interp import bilinear_gradient, bilinear_sample, smooth_gradient, upsample_bilinear
+from ._kernel_data import GridMapping
 from ._typing import (
     ArrayLike,
     Bounds,
@@ -328,7 +329,10 @@ class Terrain:
     def grid_mapping(self) -> GridMapping:
         """The (lon, lat) to grid mapping for the compute kernels.
 
-        Returns ``(params, lut_x, lut_y)``. See :mod:`pix2geo._kernel_data`.
+        Returns the named tuple ``(params, lut_x, lut_y)``. The affine coefficients,
+        longitude wrap center, lookup mode and pole are named fields of
+        :class:`~pix2geo._kernel_data.GridParams`. The lookup arrays are read-only.
+
         A WGS84 geographic raster maps with an exact affine transform. Other
         CRSs map through lookup tables that pyproj fills on a regular
         lon/lat lattice. The kernels interpolate the tables bilinearly. The

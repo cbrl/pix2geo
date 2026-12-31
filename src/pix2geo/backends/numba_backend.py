@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numba
 
-from .._typing import FloatArray, RayLimits
+from .._kernel_data import RayLimits, RayOutput
+from .._typing import FloatArray
 from ._kernel import _F, Decorator, build_kernels, run_cpu_kernel
 
 if TYPE_CHECKING:
@@ -21,9 +22,10 @@ if TYPE_CHECKING:
 
 
 def _compile(func: _F) -> _F:
-    # Keep these steps in the per-segment loop. A separate call for each
-    # piece adds measurable overhead on long, shallow rays.
-    inline = func.__name__ in ("bend_step", "split_at_wrap", "trace_piece")
+    # Inline trace_ray to avoid passing all five output views through a
+    # function call per ray. Keep write_ray separate for correct prange
+    # stores. The other three helpers run in the inner segment loop.
+    inline = func.__name__ in ("trace_ray", "bend_step", "split_at_wrap", "trace_piece")
     jit = cast(
         Decorator, numba.njit(cache=True, nogil=True, inline="always" if inline else "never")
     )
@@ -68,7 +70,7 @@ def trace_rays(
     orig: FloatArray,
     dirs: FloatArray,
     limits: RayLimits,
-) -> FloatArray:
+) -> RayOutput:
     """Run the kernel. See :meth:`pix2geo.backends.Backend.trace_rays`."""
     with _kernel_lock(), numba.parallel_chunksize(CHUNK_SIZE):
         return run_cpu_kernel(kernels.trace_rays, terrain, orig, dirs, limits)

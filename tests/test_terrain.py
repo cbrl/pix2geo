@@ -18,7 +18,6 @@ from conftest import (
 )
 from pix2geo import ConstantGeoid, HeightPyramid, RasterGeoid, Terrain
 from pix2geo._grid import _GridGeometry
-from pix2geo._kernel_data import P_POLE
 from pix2geo._raster import _Axis, _plan_mosaic, _Tile
 
 
@@ -424,7 +423,8 @@ def test_geometry_without_elevations():
     np.testing.assert_allclose(geometry.lonlat_to_grid(lon, lat), (x, y), atol=1e-8)
     params, lut_x, lut_y = geometry.grid_mapping(lut_step=5, lut_max_size=9)
     assert lut_x.shape == lut_y.shape == (7, 9)
-    assert all(not a.flags.writeable for a in (params, lut_x, lut_y))
+    assert params.use_lut
+    assert not lut_x.flags.writeable and not lut_y.flags.writeable
     center, radius = geometry.bounding_sphere(-100, 1000)
     points = ecef_reference(lat, lon, [-100, 500, 1000])
     assert np.all(np.linalg.norm(points - center, axis=-1) <= radius)
@@ -441,8 +441,7 @@ def test_cylindrical_raster_at_a_pole_uses_the_lonlat_lattice():
     # The pole is a line in this CRS (EASE-Grid 2.0 Global), not a point.
     h = np.full((100, 100), 10.0, np.float32)
     t = Terrain.from_array(h, Affine(1000, 0, 0, 0, -1000, 7314540), "EPSG:6933")
-    params, _, _ = t.grid_mapping()
-    assert params[P_POLE] == 0
+    assert t.grid_mapping().params.pole == 0
 
 
 @pytest.mark.parametrize("make", ["wgs84", "utm", "pole", "near_pole", "antimeridian", "global"])

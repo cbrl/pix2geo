@@ -30,7 +30,7 @@ from ._geodesy import (
 )
 from ._refraction import aim_rays, bent_ray_ellipsoid_intersection
 from ._typing import ArrayLike, BoolArray, FloatArray, StatusArray
-from .backends import Backend, get_backend
+from .backends import Backend, BackendChoice, RayOutput, get_backend
 from .camera import CameraModel, in_image
 from .geoid import SupportsUndulation
 from .pose import CameraPose
@@ -238,7 +238,7 @@ class Geolocator:
     terrain:
         The elevation model.
     backend:
-        ``"auto"``, ``"numba"``, ``"cupy"``, ``"python"`` or a
+        ``"auto"``, ``"numba"``, ``"cuda"``, ``"python"`` or a
         :class:`~pix2geo.backends.Backend` instance.
     max_segment_length:
         The longest grid-space segment, in meters. A segment is straight in the
@@ -262,7 +262,7 @@ class Geolocator:
     def __init__(
         self,
         terrain: Terrain,
-        backend: str | Backend = "auto",
+        backend: BackendChoice | Backend = "auto",
         *,
         max_segment_length: float = 500.0,
         max_range: float | None = None,
@@ -405,7 +405,7 @@ class Geolocator:
             sight_in = sight.reshape(-1, 3)[idx]
             sight_in = sight_in / np.linalg.norm(sight_in, axis=-1, keepdims=True)
             dist = np.vecdot(vec_in, sight_in)
-            t_stop = self._trace(cam.reshape(1, 3), sight_in, dist)[0]
+            t_stop = self._trace(cam.reshape(1, 3), sight_in, dist).t
             blocked = np.zeros(np.shape(visible), dtype=bool)
             flat = blocked.reshape(-1)
             flat[idx] = t_stop < dist - tolerance
@@ -500,10 +500,10 @@ class Geolocator:
         """
         # The kernel gives the ray parameter where each ray stops, the geodetic
         # coordinates of each hit, and the status. Only a hit has a range.
-        t_hit, lat, lon, alt, state = self._trace(o, d)
-        status = state.astype(np.uint8)
+        out = self._trace(o, d)
+        status = out.status.astype(np.uint8)
         hit = status == RayStatus.HIT
-        t_hit[~hit] = np.nan
+        out.t[~hit] = np.nan
 
         # Rays that miss the terrain can hit the fallback ellipsoid. A hit
         # behind the camera (t <= 0) does not count.
@@ -512,26 +512,26 @@ class Geolocator:
             o_miss = np.broadcast_to(o, d.shape)[miss]
             height = float(fallback_height)
             if self.refraction:
-                t_hit[miss], points = bent_ray_ellipsoid_intersection(
+                out.t[miss], points = bent_ray_ellipsoid_intersection(
                     o_miss, d[miss], height, self.refraction
                 )
             else:
                 t_near, _ = ray_ellipsoid_intersection(o_miss, d[miss], height)
-                t_hit[miss] = np.where(t_near > 0, t_near, np.nan)
-                points = o_miss + t_hit[miss, None] * d[miss]
-            lat[miss], lon[miss], alt[miss] = ecef_to_geodetic(points)
+                out.t[miss] = np.where(t_near > 0, t_near, np.nan)
+                points = o_miss + out.t[miss, None] * d[miss]
+            out.lat[miss], out.lon[miss], out.height[miss] = ecef_to_geodetic(points)
 
         return GeoResult(
-            lat=lat.reshape(shape),
-            lon=lon.reshape(shape),
-            alt=alt.reshape(shape),
-            range=t_hit.reshape(shape),
+            lat=out.lat.reshape(shape),
+            lon=out.lon.reshape(shape),
+            alt=out.height.reshape(shape),
+            range=out.t.reshape(shape),
             status=status.reshape(shape),
             geoid=self.terrain.geoid,
         )
 
-    def _trace(self, o: FloatArray, d: FloatArray, targets: FloatArray | None = None) -> FloatArray:
-        """The ``(5, n)`` output of :meth:`~pix2geo.backends.Backend.trace_rays`."""
+    def _trace(self, o: FloatArray, d: FloatArray, targets: FloatArray | None = None) -> RayOutput:
+        """Trace batches and combine their results in ray order."""
         # Batches limit the memory of each backend call. An empty batch also
         # makes one call, so the result always comes from the backend.
         batches = []
@@ -548,7 +548,7 @@ class Geolocator:
             )
             batches.append(batch)
 
-        return batches[0] if len(batches) == 1 else np.concatenate(batches, axis=1)
+        return RayOutput.concatenate(batches)
 
 
 def pixel_to_geo(
@@ -557,7 +557,7 @@ def pixel_to_geo(
     pose: CameraPose,
     terrain: Terrain,
     *,
-    backend: str | Backend = "auto",
+    backend: BackendChoice | Backend = "auto",
     fallback_height: float | None = None,
     **kwargs: Any,
 ) -> GeoResult:

@@ -592,7 +592,7 @@ def test_sensitivity_predicts_the_move_of_the_hits(backend_name):
     move = move[same]
     move = np.linalg.norm(move - np.vecdot(move, up)[:, None] * up, axis=-1)
 
-    # The cells are not planes. The CuPy backend has a height noise of about 0.1 mm,
+    # The cells are not planes. The CUDA backend has a height noise of about 0.1 mm,
     # which is 3 % of dh.
     q = geo.hit_geometry(pose, res)
     assert (q.grazing[res.hit] > 0).all() and np.median(q.slope[res.hit]) > 20

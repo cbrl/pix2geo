@@ -18,7 +18,6 @@ __all__ = [
     "CRSLike",
     "FloatArray",
     "GridLut",
-    "GridParams",
     "HeightGrid",
     "IntArray",
     "LevelOffsets",
@@ -27,7 +26,6 @@ __all__ = [
     "PathLike",
     "PyramidData",
     "RasterSource",
-    "RayLimits",
     "StatusArray",
 ]
 
@@ -71,16 +69,8 @@ PyramidData = NDArray[np.float32]
 LevelOffsets = NDArray[np.int64]
 
 #: ``(rows, cols)`` of each quadtree level, shape ``(levels, 2)``. Level 0 is
-#: the cell level. The CuPy backend uploads it as int32.
+#: the cell level. The CUDA backend uploads it as int32.
 LevelShapes = NDArray[np.int64]
-
-#: The packed (lon, lat) to grid mapping, shape ``(N_PARAMS,)``. See
-#: :func:`~pix2geo._kernel_data.make_grid_params`.
-GridParams = NDArray[np.float64]
-
-#: Batch clip settings, optionally followed by one target distance per ray. See
-#: :func:`~pix2geo._kernel_data.make_ray_limits`.
-RayLimits = NDArray[np.float64]
 
 #: Grid coordinates (x or y) on a regular lon/lat lattice, for projected CRSs.
 #: A ``(2, 2)`` dummy for geographic rasters.

@@ -17,9 +17,10 @@ works on its own. For large images, choose an accelerator that fits your machine
 | NVIDIA GPU with CUDA 13 | `python -m pip install -e ".[cuda13]"` |
 | Test suite | `python -m pip install -e ".[test]"` |
 
-Match the CuPy package to your CUDA Toolkit version. If you have a compatible
-NVIDIA driver but no toolkit, install `"cupy-cuda12x[ctk]"` or
-`"cupy-cuda13x[ctk]"` to get the CUDA libraries from PyPI.
+The GPU extras install Numba CUDA MLIR and matching CUDA libraries, including
+nvJitLink. They require Python 3.11 or newer and a compatible NVIDIA driver.
+The CPU and GPU accelerators are independent. Install both with, for example,
+`python -m pip install -e ".[numba,cuda13]"`.
 
 ## Quick start
 
@@ -293,27 +294,27 @@ straight line.
 | Name | Requires | Notes |
 |---|---|---|
 | `numba` | Numba | Multi-threaded. The code compiles on first use and goes into a disk cache. |
-| `cupy` | CuPy, NVIDIA GPU | One CUDA thread per ray. `cupyx.jit` compiles the kernel to CUDA. Uses 32-bit floats for some math. |
+| `cuda` | Numba CUDA MLIR, NVIDIA GPU | Each GPU thread traces rays using a private quadtree stack. Terrain arrays upload once per device. |
 | `python` | - | The same algorithm in pure Python. Use it when you have only a few rays, or as a reference. |
-| `auto` | varies | Batches of 20,000 or more rays use CuPy (if available). Other batches use Numba, then CuPy, then Python. |
+| `auto` | varies | Batches of 20,000 or more rays use CUDA (if available). Other batches use CPU Numba, then CUDA, then Python. |
 
 `pix2geo.available_backends()` lists the backends that work on the system. Set
-`PIX2GEO_DISABLE_NUMBA=1` or `PIX2GEO_DISABLE_CUPY=1` to hide a backend.
+`PIX2GEO_DISABLE_NUMBA=1` or `PIX2GEO_DISABLE_CUDA=1` to hide a backend.
 
 If an explicitly selected backend fails to load, `BackendUnavailableError.__cause__`
-holds the original exception. CuPy compiles the kernel when the backend loads,
+holds the original exception. Numba CUDA MLIR compiles the kernel when the backend loads,
 so a missing CUDA compiler surfaces then. Automatic selection skips unavailable
 backends.
 
 All backends share [one kernel](src/pix2geo/backends/_kernel.py). On many GPUs,
-double precision is much slower than single precision. CuPy keeps geodetic
+double precision is much slower than single precision. CUDA keeps geodetic
 calculations in float64 to preserve precision at Earth-scale distances. It uses
 float32 and int32 for the quadtree traversal, with coordinates relative to the
 segment.
 
 ### Sharing a geolocator across threads
 
-Threads can share a `Geolocator` and its `Terrain`. CuPy processes one batch at
+Threads can share a `Geolocator` and its `Terrain`. CUDA processes one batch at
 a time, so a small request can end up waiting behind a large one.
 
 Numba also serializes pix2geo batches when it uses the `workqueue` threading
@@ -363,7 +364,10 @@ not the accuracy of a location from a real camera.
 | Geodetic to ECEF | Within 1e-8 m of PROJ. |
 | Projected grid lookup | Within 0.001 pixel of pyproj in tests. |
 | Ellipsoid clipping | Below 3 cm for heights under 20 km. The kernel allows a 1 m margin. |
-| CuPy compared with CPU | Median difference of 0.03–0.08 mm in the benchmark views. For 99.9% of rays the difference was below 1.5 mm. All agreed on hit or miss. |
+| CUDA compared with CPU Numba | Across three 1080p views (nadir and oblique, with and without refraction for the oblique view), all ray states agreed. Median range differences were below 0.06 mm in each view. The 99.9th percentile was below 1.1 mm. |
+
+Grazing rays can amplify a small height difference. The largest range
+difference between CUDA and CPU Numba in those views was 0.13 m.
 
 ### Refraction error
 
@@ -383,7 +387,10 @@ The following run of `python benchmarks/bench_backends.py` used a 4,096 × 4,096
 DEM with 13 quadtree levels and a 1,920 × 1,080 image (2,073,600 rays).
 The machine had an AMD Ryzen 7 7700X and an NVIDIA RTX 5070 Ti.
 
-| View | numba | cupy | python |
+| View | numba | cuda | python |
 |---|---|---|---|
-| nadir | 0.25 s (8.2 M rays/s) | 0.11 s (19.1 M rays/s) | 11.5 k rays/s |
-| oblique (pitch -20°, 30 km max range) | 0.93 s (2.2 M rays/s) | 0.12 s (17.4 M rays/s) | 4.7 k rays/s |
+| nadir | 0.43 s (4.8 M rays/s) | 0.13 s (15.9 M rays/s) | 11.9 k rays/s |
+| oblique (pitch -20 degrees) | 0.72 s (2.9 M rays/s) | 0.14 s (14.8 M rays/s) | 4.4 k rays/s |
+
+These timings include camera processing and result transfers after warm-up.
+The Python column uses a sample of 2,000 rays.

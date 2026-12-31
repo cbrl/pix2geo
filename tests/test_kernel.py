@@ -3,34 +3,80 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from affine import Affine
 
-from conftest import BACKEND_ATOL, LAT0, LON0, ecef_reference, polar_terrain, utm_terrain
+from conftest import (
+    BACKEND_ATOL,
+    LAT0,
+    LON0,
+    ecef_reference,
+    enu_axes_reference,
+    polar_terrain,
+    utm_terrain,
+)
 from pix2geo import (
     Backend,
+    BackendUnavailableError,
     CameraIntrinsics,
     CameraPose,
     Geolocator,
+    RayOutput,
     RayStatus,
     Terrain,
     _kernel_data,
     available_backends,
+    get_backend,
     ray_ellipsoid_intersection,
 )
 from pix2geo._geodesy import (
     WGS84_A,
     WGS84_B,
-    WGS84_E2,
-    WGS84_EP2,
     ecef_to_geodetic,
     geodetic_to_ecef,
 )
-from pix2geo.backends import _kernel
+from pix2geo.backends import AutoBackend, _kernel
 from pix2geo.backends.python_backend import kernels
+
+
+def test_cuda_selection(backends):
+    if "cuda" in backends:
+        assert get_backend("cuda").name == "cuda"
+        assert AutoBackend().select(20000).name == "cuda"
+    else:
+        with pytest.raises(BackendUnavailableError) as error:
+            get_backend("cuda")
+        assert error.value.__cause__ is not None
+        assert AutoBackend().select(20000).name == backends[0]
+    assert AutoBackend().select(1).name == backends[0]
+
+
+def test_ray_output(backend_name):
+    terrain = Terrain.from_array(
+        np.full((2, 2), 123.0), Affine(0.01, 0, LON0 - 0.01, 0, -0.01, LAT0 + 0.01)
+    )
+    origin = ecef_reference(LAT0, LON0, 1123.0).reshape(1, 3)
+    up = enu_axes_reference(LAT0, LON0)[2]
+    backend = get_backend(backend_name)
+    output = backend.trace_rays(terrain, origin, [-up, up])
+    assert isinstance(output, RayOutput)
+    for field in output:
+        assert field.shape == (2,)
+        assert field.dtype == np.float64
+        assert field.flags.writeable
+    np.testing.assert_array_equal(output.status, [RayStatus.HIT, RayStatus.SKY])
+    for field, expected in zip(
+        (output.t, output.lat, output.lon, output.height), (1000.0, LAT0, LON0, 123.0)
+    ):
+        np.testing.assert_allclose(
+            field, [expected, np.nan], rtol=0, atol=BACKEND_ATOL[backend_name]
+        )
+
+    empty = backend.trace_rays(terrain, origin, np.empty((0, 3)))
+    assert isinstance(empty, RayOutput)
+    assert all(field.shape == (0,) for field in empty)
 
 
 def test_kernel_bowring_matches_true_coordinates():
@@ -38,11 +84,9 @@ def test_kernel_bowring_matches_true_coordinates():
     lat = rng.uniform(-89.9, 89.9, 2000)
     lon = rng.uniform(-180, 180, 2000)
     h = rng.uniform(-1000, 50000, 2000)
-    x, y, z = ecef_reference(lat, lon, h).T
+    points = ecef_reference(lat, lon, h)
     for i in range(len(lat)):
-        la, lo, hh = kernels.ecef_to_geodetic(
-            x[i], y[i], z[i], WGS84_A, WGS84_B, WGS84_E2, WGS84_EP2
-        )
+        la, lo, hh = kernels.ecef_to_geodetic(tuple(points[i]))
         assert np.degrees(la) == pytest.approx(lat[i], abs=1e-10)
         assert np.degrees(lo) == pytest.approx(lon[i], abs=1e-10)
         assert hh == pytest.approx(h[i], abs=1e-6)
@@ -56,17 +100,16 @@ def test_kernel_grid_mapping_matches_pyproj(make, hills_terrain):
         "pole": lambda: polar_terrain(200),
         "near_pole": lambda: polar_terrain(200, spacing=1000.0, center=(150e3, -60e3)),
     }[make]()
-    params, lut_x, lut_y = ter.grid_mapping()
-    mode = _kernel_data.MODE_AFFINE if make == "wgs84" else _kernel_data.MODE_LUT
-    assert params[_kernel_data.P_MODE] == mode
-    assert params[_kernel_data.P_POLE] == (1 if "pole" in make else 0)
+    mapping = ter.grid_mapping()
+    assert mapping.params.use_lut == (make != "wgs84")
+    assert mapping.params.pole == (1 if "pole" in make else 0)
     rng = np.random.default_rng(9)
     gx = rng.uniform(0, ter.shape[1] - 1, 500)
     gy = rng.uniform(0, ter.shape[0] - 1, 500)
     lon, lat = ter.grid_to_lonlat(gx, gy)
     x, y, z = ecef_reference(lat, lon, 1234.0).T
     for i in range(len(gx)):
-        kx, ky, kh = kernels.ecef_to_grid(x[i], y[i], z[i], params, lut_x, lut_y)
+        kx, ky, kh = kernels.ecef_to_grid((x[i], y[i], z[i]), mapping)
         assert kx == pytest.approx(gx[i], abs=1e-3)
         assert ky == pytest.approx(gy[i], abs=1e-3)
         assert kh == pytest.approx(1234.0, abs=1e-6)
@@ -143,8 +186,8 @@ def test_walk_matches_a_test_of_each_cell():
     h = rng.uniform(0, 10, (rows + 1, cols + 1)).astype(np.float32)
     h[rng.uniform(size=h.shape) < 0.08] = np.nan
     ter = Terrain.from_array(h, Affine(1e-3, 0, LON0, 0, -1e-3, LAT0))
-    pyr = ter.pyramid
-    stack = np.empty((_kernel.stack_size(pyr.num_levels), 3), np.int64)
+    surface = _kernel_data.TerrainData.from_terrain(ter).surface
+    stack = np.empty((_kernel.stack_size(ter.pyramid.num_levels), 3), np.int64)
 
     def reference(x0, y0, z0, x1, y1, z1, curve):
         first = (2.0, _kernel.S_CONTINUE)
@@ -155,7 +198,9 @@ def test_walk_matches_a_test_of_each_cell():
             if ta > tb or np.isnan(h[i : i + 2, j : j + 2]).any():
                 continue
             posts = h[[i, i, i + 1, i + 1], [j, j + 1, j, j + 1]].astype(float)
-            t = kernels.bilinear_hit(*posts, x0 - j, y0 - i, z0, dx, dy, dz, curve, ta, tb)
+            t = kernels.bilinear_hit(
+                tuple(posts), (x0 - j, y0 - i, z0), (dx, dy, dz), curve, ta, tb
+            )
             if t >= 0.0:
                 first = min(first, (t, _kernel.S_HIT))
             elif t == _kernel.BELOW:
@@ -178,8 +223,8 @@ def test_walk_matches_a_test_of_each_cell():
         t_ref, state_ref = reference(*a, z0, *b, z1, curve)
         row0, col0 = int(a[1]), int(a[0])
         t, state = kernels.trace_segment(
-            h, pyr.data, pyr.offsets, pyr.shapes, row0, col0,
-            a[0] - col0, a[1] - row0, z0, b[0] - col0, b[1] - row0, z1, curve, stack,
+            surface, row0, col0,
+            (a[0] - col0, a[1] - row0, z0), (b[0] - col0, b[1] - row0, z1), curve, stack,
         )  # fmt: skip
         states[state] += 1
         assert (state == _kernel.S_HIT) == (state_ref == _kernel.S_HIT)
@@ -306,7 +351,7 @@ for t in threads:
     t.join()
 want = backend.trace_rays(terrain, orig, dirs)
 same = sum(np.array_equal(res, want, equal_nan=True) for res in results)
-print(numba.threading_layer(), same, int(want[4].min()))
+print(numba.threading_layer(), same, int(want.status.min()))
 """
     env = {
         **os.environ,
@@ -378,34 +423,34 @@ def test_kernel_ellipsoid_hits_match_numpy():
         near, far = ray_ellipsoid_intersection(o, d, h)
         assert 0 < np.isnan(near).mean() < 1
         for i in range(n):
-            kn, kf = kernels.ellipsoid_hits(*o[i], *d[i], WGS84_A + h, WGS84_B + h, 0.0)
+            kn, kf = kernels.ellipsoid_hits(tuple(o[i]), tuple(d[i]), WGS84_A + h, WGS84_B + h, 0.0)
             assert kn == pytest.approx(near[i], rel=1e-9, abs=1e-6, nan_ok=True)
             assert kf == pytest.approx(far[i], rel=1e-9, abs=1e-6, nan_ok=True)
 
 
-@pytest.mark.skipif("cupy" not in available_backends(), reason="needs the CuPy backend")
-def test_cupy_terrain_cache_is_per_device(monkeypatch):
-    from pix2geo.backends import cupy_backend
+@pytest.mark.skipif("cuda" not in available_backends(), reason="needs the CUDA backend")
+def test_cuda_terrain_cache_is_per_device():
+    from pix2geo.backends import cuda_backend
 
     # Simulate a device switch on a single GPU while doing real uploads.
-    cp = cupy_backend.cp
-    device = SimpleNamespace(id=0)
-    fake_cuda = SimpleNamespace(Device=lambda: device)
-    monkeypatch.setattr(cupy_backend, "cp", SimpleNamespace(cuda=fake_cuda, asarray=cp.asarray))
     terrain = utm_terrain(30)
-    first = cupy_backend._device_terrain(terrain)
-    device.id = 1
-    second = cupy_backend._device_terrain(terrain)
+    first = cuda_backend._device_terrain(terrain, 0)
+    second = cuda_backend._device_terrain(terrain, 1)
     assert second is not first
-    assert cupy_backend._device_terrain(terrain) is second
-    device.id = 0
-    assert cupy_backend._device_terrain(terrain) is first
-    for host, gpu in zip(_kernel_data.TerrainArrays.from_terrain(terrain), first):
-        np.testing.assert_array_equal(host, cp.asnumpy(gpu))
+    assert cuda_backend._device_terrain(terrain, 1) is second
+    assert cuda_backend._device_terrain(terrain, 0) is first
+    data = _kernel_data.TerrainData.from_terrain(terrain)
+    assert first.mapping.params is data.mapping.params
+    for host, gpu in zip(data.surface, first.surface):
+        np.testing.assert_array_equal(host, gpu.copy_to_host())
+    np.testing.assert_array_equal(data.mapping.lut_x, first.mapping.lut_x.copy_to_host())
+    np.testing.assert_array_equal(data.mapping.lut_y, first.mapping.lut_y.copy_to_host())
+    assert first.surface.offsets.dtype == np.int64
+    assert first.surface.shapes.dtype == np.int32
 
 
-@pytest.mark.skipif("cupy" not in available_backends(), reason="needs the CuPy backend")
-def test_cupy_float32_walk_keeps_precision_on_wide_raster():
+@pytest.mark.skipif("cuda" not in available_backends(), reason="needs the CUDA backend")
+def test_cuda_float32_walk_keeps_precision_on_wide_raster():
     # A raster 40000 columns wide, with the camera near column 39000. There,
     # float32 grid coordinates are 0.004 cells (9 cm) apart. The walk uses
     # coordinates relative to each segment, so the hits keep millimeter precision.
@@ -419,7 +464,27 @@ def test_cupy_float32_walk_keeps_precision_on_wide_raster():
     uv = np.stack(np.meshgrid(np.arange(0, 640, 64.0), np.arange(240, 480, 24.0)), -1)
 
     ref = Geolocator(ter, backend="python").pixel_to_geo(cam, pose, uv)
-    out = Geolocator(ter, backend="cupy").pixel_to_geo(cam, pose, uv)
+    out = Geolocator(ter, backend="cuda").pixel_to_geo(cam, pose, uv)
     assert ref.hit.all()
     np.testing.assert_array_equal(out.hit, ref.hit)
     np.testing.assert_allclose(out.range, ref.range, rtol=0, atol=2e-3)
+
+
+@pytest.mark.skipif("cuda" not in available_backends(), reason="needs the CUDA backend")
+def test_cuda_grid_stride_reuses_stack(hills_terrain):
+    from pix2geo.backends import cuda_backend
+
+    # Repeat a pattern of different rays across more than two full device
+    # grids. Each thread must start each walk with an empty stack.
+    device = cuda_backend.cuda.get_current_device()
+    n = 2 * device.MULTIPROCESSOR_COUNT * device.MAX_THREADS_PER_MULTIPROCESSOR + 1
+    pose = CameraPose.from_euler(LAT0, LON0, 3000, yaw=10, pitch=-35, roll=0)
+    rays = np.array([[0, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1], [-1, 0, 1]], float)
+    dirs = pose.rays_to_ecef(rays / np.linalg.norm(rays, axis=1, keepdims=True))
+    orig = ecef_reference(LAT0, LON0, 3000).reshape(1, 3)
+    backend = get_backend("cuda")
+    ref = backend.trace_rays(hills_terrain, orig, dirs, refraction=0.17)
+    indices = np.random.default_rng(12).integers(len(dirs), size=n)
+    got = backend.trace_rays(hills_terrain, orig, dirs[indices], refraction=0.17)
+    for actual, expected in zip(got, ref):
+        np.testing.assert_array_equal(actual, expected[indices])

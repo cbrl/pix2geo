@@ -1,26 +1,8 @@
-"""Array layouts shared by terrain preparation and the ray tracing backends.
+"""Named inputs and output rows shared by the ray tracing backends.
 
-Grid mapping
-------------
-:func:`make_grid_params` packs the mapping into a float64 vector.
-
-* ``params[P_AFFINE:P_AFFINE + 6]``: affine ``(A, B, C, D, E, F)`` from
-  (lon, lat) in degrees to fractional indices ``u = A*lon + B*lat + C`` and
-  ``v = D*lon + E*lat + F``.
-* ``params[P_WRAP]``: center longitude for wrap-around, or NaN for no wrap.
-* ``params[P_MODE]``: ``MODE_AFFINE`` when ``(u, v)`` are grid coordinates.
-  ``MODE_LUT`` when ``(u, v)`` address the lookup tables ``lut_x`` and
-  ``lut_y``, which hold grid coordinates on a regular lon/lat lattice (for
-  projected CRSs). The tables end a little beyond the raster. The kernel cuts a
-  segment that crosses their border, and walks only the inner part.
-* ``params[P_POLE]``: 0 when the lookup table lattice is regular in lon/lat. 1
-  or -1 when it is regular in the polar plane of the north or south pole (see
-  :func:`~pix2geo._geodesy.polar_plane`), which has no singularity at the pole.
-  The affine then maps from polar plane coordinates in place of (lon, lat).
-* ``params[P_A]``, ``params[P_B]``, ``params[P_E2]``, ``params[P_EP2]``:
-  ellipsoid semi-major and semi-minor axes, and first and second
-  eccentricity squared. Precompute all four to avoid deriving ``b``
-  and ``ep2`` at every point.
+Build the records on the host. CUDA MLIR can read named fields in the
+kernel, but cannot compile named tuple constructors. Keep GridParams
+and RayLimits flat so CPU Numba can pass them through a parallel loop.
 """
 
 from __future__ import annotations
@@ -31,98 +13,132 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from ._geodesy import WGS84_A, WGS84_B, WGS84_E2, WGS84_EP2
 from ._refraction import EARTH_RADIUS
 from ._typing import (
     FloatArray,
     GridLut,
-    GridParams,
     HeightGrid,
     LevelOffsets,
     LevelShapes,
     PyramidData,
-    RayLimits,
 )
 
 if TYPE_CHECKING:
     from .terrain import Terrain
 
 
-class TerrainArrays(NamedTuple):
-    """Read-only arrays in kernel argument order, shared by all batches."""
+class Surface(NamedTuple):
+    """Elevation posts and the quadtree used to traverse them."""
 
     heights: HeightGrid
     pyramid: PyramidData
     offsets: LevelOffsets
     shapes: LevelShapes
+
+
+class GridParams(NamedTuple):
+    """Affine transform and coordinate system of the mapping.
+
+    The affine maps (p1, p2) to u = a*p1 + b*p2 + c and v = d*p1 + e*p2 + f.
+    With a lookup table, (u, v) are fractional table indices. Otherwise
+    they are final grid coordinates.
+
+    Normally (p1, p2) are longitude and latitude in degrees. A finite
+    wrap_center keeps longitude within 180 degrees of the raster center.
+    A pole of +1 or -1 selects north or south polar plane coordinates.
+    """
+
+    a: float
+    b: float
+    c: float
+    d: float
+    e: float
+    f: float
+    wrap_center: float = math.nan
+    use_lut: bool = False
+    pole: int = 0
+
+
+class GridMapping(NamedTuple):
+    """Affine parameters and lookup tables for converting points to grid coordinates."""
+
     params: GridParams
     lut_x: GridLut
     lut_y: GridLut
 
+
+class TerrainData(NamedTuple):
+    """Read-only terrain inputs shared by all batches."""
+
+    surface: Surface
+    mapping: GridMapping
+
     @classmethod
-    def from_terrain(cls, terrain: Terrain) -> TerrainArrays:
+    def from_terrain(cls, terrain: Terrain) -> TerrainData:
         pyramid = terrain.pyramid
-        return cls(
-            terrain.heights, pyramid.data, pyramid.offsets, pyramid.shapes, *terrain.grid_mapping()
-        )
+        surface = Surface(terrain.heights, pyramid.data, pyramid.offsets, pyramid.shapes)
+        return cls(surface, terrain.grid_mapping())
 
 
-# Layout of the ``params`` vector.
-P_AFFINE = 0
-P_WRAP = 6
-P_MODE = 7
-P_A = 8
-P_B = 9
-P_E2 = 10
-P_EP2 = 11
-P_POLE = 12
-N_PARAMS = 13
+class RayLimits(NamedTuple):
+    """Search bounds in meters and the sea-level curvature in inverse meters.
 
-MODE_AFFINE = 0.0
-MODE_LUT = 1.0
+    The elevation band and bounding sphere include BAND_MARGIN. For visibility
+    checks, occlusion_distances holds one range per ray and overrides max_range.
+    An empty array selects ordinary ray tracing.
+    """
 
-# Layout of the ``limits`` vector.
-L_H_MIN = 0
-L_H_MAX = 1
-L_T_MAX = 2
-L_SEGMENT = 3
-L_CENTER = 4
-L_RADIUS = 7
-L_BEND = 8
-L_OCCLUSION = 9
-N_LIMITS = 10  # For occlusion only, limits[N_LIMITS + r] holds the distance to target r.
+    h_min: float
+    h_max: float
+    max_range: float
+    max_segment_length: float
+    center_x: float
+    center_y: float
+    center_z: float
+    radius: float
+    bend: float
+    occlusion_distances: FloatArray
 
-# Layout of the rows of the output array.
-O_T = 0
-O_LAT = 1
-O_LON = 2
-O_H = 3
-O_STATUS = 4
-N_OUT = 5
+
+class RayOutput(NamedTuple):
+    """Results of :meth:`pix2geo.Backend.trace_rays` in input ray order.
+
+    Each field is a writable float64 array of shape ``(n,)``.
+
+    * ``t`` is the ray parameter in meters at the first hit or the first point
+      known to be below the surface. It is NaN if the ray stays above the surface.
+    * ``lat`` and ``lon`` are in degrees and ``height`` is ellipsoidal height in
+      meters. All three are NaN for rays without a hit.
+    * ``status`` contains :class:`~pix2geo.RayStatus` codes.
+    """
+
+    t: FloatArray
+    lat: FloatArray
+    lon: FloatArray
+    height: FloatArray
+    status: FloatArray
+
+    @classmethod
+    def empty(cls, n: int) -> RayOutput:
+        """Allocate uninitialized fields for ``n`` rays in one contiguous buffer."""
+        return cls(*np.empty((len(cls._fields), n), dtype=np.float64))
+
+    @classmethod
+    def concatenate(cls, batches: Sequence[RayOutput]) -> RayOutput:
+        """Join batches in order, returning a single batch unchanged."""
+        if len(batches) == 1:
+            return batches[0]
+
+        out = cls.empty(sum(batch.t.size for batch in batches))
+        for dest, parts in zip(out, zip(*batches)):
+            np.concatenate(parts, out=dest)
+        return out
+
 
 #: The height band of the terrain grows by this margin (meters) on each side.
 #: It covers the difference between a grown ellipsoid and a surface of
 #: constant height (less than 3 cm below 20 km).
 BAND_MARGIN = 1.0
-
-
-def make_grid_params(
-    affine: Sequence[float],
-    wrap_center: float | None = None,
-    use_lut: bool = False,
-    pole: int = 0,
-) -> GridParams:
-    """Pack the (lon, lat) to grid mapping into the ``params`` vector."""
-    params = np.empty(N_PARAMS)
-    params[P_AFFINE : P_AFFINE + 6] = affine
-    params[P_WRAP] = np.nan if wrap_center is None else wrap_center
-    params[P_MODE] = MODE_LUT if use_lut else MODE_AFFINE
-    params[P_A] = WGS84_A
-    params[P_B] = WGS84_B
-    params[P_E2] = WGS84_E2
-    params[P_EP2] = WGS84_EP2
-    params[P_POLE] = pole
-    return params
 
 
 def make_ray_limits(
@@ -132,33 +148,21 @@ def make_ray_limits(
     refraction: float = 0.0,
     occlusion_distances: FloatArray | None = None,
 ) -> RayLimits:
-    """Pack the ray clip settings into the ``limits`` vector.
-
-    * ``limits[L_H_MIN]``, ``limits[L_H_MAX]``: the height band of the
-      terrain, with :data:`BAND_MARGIN`. The kernel clips each ray to it.
-    * ``limits[L_T_MAX]``: the largest ray parameter (``max_range``), or
-      infinity for no limit.
-    * ``limits[L_SEGMENT]``: the longest segment (``max_segment_length``).
-    * ``limits[L_CENTER:L_CENTER + 3]``, ``limits[L_RADIUS]``: the sphere around
-      the terrain (:meth:`~pix2geo.terrain.Terrain.bounding_sphere`), with
-      :data:`BAND_MARGIN`. No point outside it is over the raster and in the
-      height band.
-    * ``limits[L_BEND]``: the curvature (1/m) of a horizontal ray at sea level, from
-      the coefficient ``refraction``. 0 for straight rays.
-    * ``limits[L_OCCLUSION]``: 1 for visibility checks. In this mode the
-      distances after the fixed fields replace ``L_T_MAX`` for each ray.
-    """
+    """Prepare one batch, keeping the scalar types stable for the JIT compilers."""
     center, radius = terrain.bounding_sphere()
-    limits = np.empty(N_LIMITS + (0 if occlusion_distances is None else len(occlusion_distances)))
-    limits[L_H_MIN] = terrain.h_min - BAND_MARGIN
-    limits[L_H_MAX] = terrain.h_max + BAND_MARGIN
-    limits[L_T_MAX] = math.inf if max_range is None else max_range
-    limits[L_SEGMENT] = max_segment_length
-    limits[L_CENTER : L_CENTER + 3] = center
-    limits[L_RADIUS] = radius + BAND_MARGIN
-    limits[L_BEND] = refraction / EARTH_RADIUS
-    limits[L_OCCLUSION] = occlusion_distances is not None
-    if occlusion_distances is not None:
-        limits[N_LIMITS:] = occlusion_distances
-
-    return limits
+    return RayLimits(
+        h_min=terrain.h_min - BAND_MARGIN,
+        h_max=terrain.h_max + BAND_MARGIN,
+        max_range=math.inf if max_range is None else float(max_range),
+        max_segment_length=float(max_segment_length),
+        center_x=float(center[0]),
+        center_y=float(center[1]),
+        center_z=float(center[2]),
+        radius=float(radius) + BAND_MARGIN,
+        bend=float(refraction) / EARTH_RADIUS,
+        occlusion_distances=(
+            np.empty(0)
+            if occlusion_distances is None
+            else np.ascontiguousarray(occlusion_distances)
+        ),
+    )

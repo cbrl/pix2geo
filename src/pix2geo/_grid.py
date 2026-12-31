@@ -9,11 +9,8 @@ from affine import Affine
 from pyproj import CRS, Transformer
 
 from ._geodesy import WGS84_A, geodetic_to_ecef, polar_plane, polar_plane_inverse, wrap_lon
-from ._kernel_data import make_grid_params
-from ._typing import ArrayLike, Bounds, FloatArray, GridLut, GridParams
-
-#: ``(params, lut_x, lut_y)``. See :meth:`Terrain.grid_mapping`.
-GridMapping = tuple[GridParams, GridLut, GridLut]
+from ._kernel_data import GridMapping, GridParams
+from ._typing import ArrayLike, Bounds, FloatArray
 
 #: A raster that comes nearer to a pole than this latitude (degrees) gets its
 #: lookup tables in the polar plane. Meridians converge fast there, so a lon/lat
@@ -93,24 +90,31 @@ class _GridGeometry:
         return float(lon.min()), south, float(lon.max()), north
 
     def grid_mapping(self, lut_step: int, lut_max_size: int) -> GridMapping:
-        """Pack an exact WGS84 affine or a sampled transform for the kernels."""
+        """Build an exact WGS84 affine or a sampled transform for the kernels."""
         if self._is_wgs84:
             mapping = self._affine_grid_mapping()
         else:
             mapping = self._lut_grid_mapping(lut_step, lut_max_size)
 
-        for array in mapping:
-            array.flags.writeable = False
+        mapping.lut_x.flags.writeable = False
+        mapping.lut_y.flags.writeable = False
         return mapping
 
     def _affine_grid_mapping(self) -> GridMapping:
         # The inverse transform, with the -0.5 pixel-center shift in its offsets.
         # The kernels do not read the lookup tables in this mode.
         inv = self._inv
-        affine = (inv.a, inv.b, inv.c - 0.5, inv.d, inv.e, inv.f - 0.5)
+        params = GridParams(
+            inv.a,
+            inv.b,
+            inv.c - 0.5,
+            inv.d,
+            inv.e,
+            inv.f - 0.5,
+            wrap_center=math.nan if self._lon_center is None else self._lon_center,
+        )
         unused = np.zeros((2, 2))
-
-        return make_grid_params(affine, self._lon_center), unused, unused
+        return GridMapping(params, unused, unused)
 
     def bounding_sphere(self, h_min: float, h_max: float) -> tuple[FloatArray, float]:
         """Enclose the footprint in ECEF over the supplied height interval."""
@@ -191,7 +195,7 @@ class _GridGeometry:
         ok = np.isfinite(lon) & np.isfinite(lat)
         lon, lat = lon[ok], lat[ok]
         pole = self._lattice_pole(lat)
-        center = None
+        center = math.nan
         if pole:
             p1, p2 = polar_plane(lat, lon, pole)
         else:
@@ -221,10 +225,19 @@ class _GridGeometry:
         # (p1, p2) to fractional lattice indices.
         d1 = a1[1] - a1[0]
         d2 = a2[1] - a2[0]
-        affine = (1.0 / d1, 0.0, -a1[0] / d1, 0.0, 1.0 / d2, -a2[0] / d2)
-        params = make_grid_params(affine, center, use_lut=True, pole=pole)
+        params = GridParams(
+            1.0 / d1,
+            0.0,
+            -a1[0] / d1,
+            0.0,
+            1.0 / d2,
+            -a2[0] / d2,
+            wrap_center=center,
+            use_lut=True,
+            pole=pole,
+        )
 
-        return params, np.ascontiguousarray(gx), np.ascontiguousarray(gy)
+        return GridMapping(params, np.ascontiguousarray(gx), np.ascontiguousarray(gy))
 
 
 def _outline(
