@@ -1,14 +1,17 @@
 # pix2geo
 
-pix2geo traces a ray from a camera through an image pixel and finds the first point
-where it meets a digital elevation model (DEM). The result gives the point's WGS84
-latitude, longitude, and height. You can also project a geographic point into the
-image and check whether terrain blocks the view.
+pix2geo traces a ray from a camera through an image pixel and finds the first
+point where it meets a digital elevation model (DEM). The result gives the
+point's WGS84 latitude, longitude, and height. You can also project a geographic
+point into the image and check whether terrain blocks the view.
 
 ## Install
 
-From the repository root, run `python -m pip install -e .`. The Python backend
-works on its own. For large images, choose an accelerator that fits your machine.
+From the repository root, run `python -m pip install -e .`.
+
+The ray casting can be performed by different backends. The Python backend works
+without any additional dependencies, but is slow. For high frequency raycasts or
+large batches, choose an accelerator that fits your machine.
 
 | To use | Install |
 | --- | --- |
@@ -24,7 +27,7 @@ The CPU and GPU accelerators are independent. Install both with, for example,
 
 ## Quick start
 
-This example uses a flat DEM so you can run it without downloading terrain data.
+This example uses a flat DEM, so you can run it without downloading terrain data.
 The camera looks straight down from 1,000 m above the surface. The center pixel
 should land at the camera's latitude and longitude, at an elevation of 1,500 m.
 
@@ -47,13 +50,11 @@ if res.hit:
                                      check_occlusion=True)
 ```
 
-To sample every eighth row and column, call `geo.image_to_geo(cam, pose, step=8)`.
-For an example with hills and an oblique view, run `python examples/quickstart.py`.
-
 ### Outputs
 
 Pass one `(u, v)` pair or an array of shape `(..., 2)` to `pixel_to_geo`.
-Each scalar field in `GeoResult` has the shape of the input without the final axis.
+Each scalar field in the returned `GeoResult` has the same shape as the input,
+without the final axis.
 
 | Field | Meaning |
 |---|---|
@@ -65,14 +66,14 @@ Each scalar field in `GeoResult` has the shape of the input without the final ax
 | `status` | What happened to the ray. |
 | `hit` | True when the ray hit the DEM (`status == RayStatus.HIT`). |
 
-pix2geo computes `alt_msl` and `ecef` the first time you read each property.
+`alt_msl` and `ecef` are computed the first time you read each property.
 
 ### Handle misses
 
 Check `hit` before treating a point as terrain. By default, a miss gives NaN
 coordinates and range. If you pass `fallback_height=h`, pix2geo also tries to
-intersect the ray with the WGS84 ellipsoid expanded by `h` meters. Even when
-that gives you coordinates, `hit` stays false and `status` explains the miss.
+intersect a missed ray with the WGS84 ellipsoid expanded by `h` meters. Even
+when that gives a result, `hit` stays false and `status` explains the miss.
 
 | `RayStatus` | Meaning |
 | --- | --- |
@@ -84,15 +85,12 @@ that gives you coordinates, `hit` stays false and `status` explains the miss.
 | `MAX_RANGE` | The ray reached `max_range` while still above the DEM. |
 | `INVALID` | The lens model could not produce a ray for this pixel. |
 
-If the ray enters mapped terrain below the surface, there's no way to tell
-where it first crossed the ground.
-
 `max_range` limits the terrain search for forward casts. With
 `geo_to_pixel(..., check_occlusion=True)`, each point's distance sets the
 limit instead. A sightline that reenters mapped terrain below the surface
 before reaching the point is blocked, even if it crossed a gap.
 
-## Set up the camera
+## Camera configuration
 
 Pixel coordinates follow OpenCV conventions. The column `u` increases to the
 right and the row `v` increases downward. The top-left pixel has its center at
@@ -101,9 +99,9 @@ right, +Y down, and +Z forward along the optical axis.
 
 ### Orientation
 
-`CameraPose.from_euler` takes yaw, pitch, and roll in degrees by default. It uses intrinsic
-Z-Y′-X″ rotations starting from local north, east, down (NED). The body axes
-point forward, right, and down.
+`CameraPose.from_euler` takes yaw, pitch, and roll in degrees by default. It uses
+intrinsic Z-Y′-X″ rotations starting from local north, east, down (NED). The body
+axes point forward, right, and down.
 
 - Yaw is the heading, clockwise from north.
 - Positive pitch raises the nose.
@@ -111,12 +109,12 @@ point forward, right, and down.
 - Without a `mount`, the optical axis is the body forward axis. With zero pitch and roll the camera looks horizontally, and `pitch=-90` looks straight down.
 
 To combine a platform attitude with gimbal angles, pass
-`mount=euler_rotation(g_yaw, g_pitch, g_roll)`. This is the rotation from the camera head to the
-platform body.
+`mount=euler_rotation(g_yaw, g_pitch, g_roll)`. This is the rotation from the
+camera head to the platform body.
 
 Use `CameraPose.from_rotation(lat, lon, alt, R, frame="NED")` if you already
 have a rotation from camera axes to NED, ENU, or ECEF. Set `frame` to the
-destination frame. Supply `R` as a SciPy `Rotation`, a 3×3 matrix, or an
+destination frame. Supply `R` as a SciPy `Rotation`, a 3x3 matrix, or an
 `(x, y, z, w)` quaternion. To aim at a known target, use `CameraPose.look_at`.
 
 ### Camera altitude
@@ -148,7 +146,7 @@ with WarpedVRT(src, crs="EPSG:4326") as vrt:
 ```
 
 Both file loaders accept open rasterio datasets. If you open a dataset yourself,
-you also close it.
+you are still responsible for closing it.
 
 ### Match the DEM's height reference
 
@@ -208,9 +206,9 @@ the camera. The browser needs network access to load three.js from jsDelivr.
 *__Note__: This explorer is entirely AI-generated and has had only basic testing.*
 
 ```bash
+python -m pix2geo.explorer  # a synthetic DEM
 python -m pix2geo.explorer dem.tif --geoid egm96 --yaw 250 --pitch -15
-python -m pix2geo.explorer                    # a synthetic DEM
-pix2geo-explorer dem.tif --dist -0.2 0.05 0 0 # use the installed command
+pix2geo-explorer dem.tif --dist -0.2 0.05 0 0  # use the installed command
 ```
 
 ```python
@@ -224,9 +222,9 @@ server = serve(geo, cam, pose, block=False)
 
 ## Use a different lens
 
-`CameraIntrinsics` models a pinhole camera with OpenCV distortion. For other
-lenses, implement the `CameraModel` protocol. This example uses an equidistant
-fisheye lens.
+`CameraIntrinsics` models a pinhole camera with the OpenCV distortion model. For
+other lenses, implement the `CameraModel` protocol. This example uses an
+equidistant fisheye lens.
 
 ```python
 from dataclasses import dataclass
@@ -255,15 +253,20 @@ class Fisheye:
 res = geo.image_to_geo(Fisheye(2000, 2000, f=600.0), pose, step=32)
 ```
 
-Return unit vectors of shape `(..., 3)` from `pixel_to_ray`. Accept vectors of
-any length in `ray_to_pixel`. Use NaN for undefined rays or projections.
+`pixel_to_ray` must return unit vectors of shape `(..., 3)`. `ray_to_pixel` must
+accept vectors of any length. Use NaN for undefined rays or projections.
 
-If your camera can be hashed by value, `image_to_geo` can reuse its rays across
-frames. Otherwise it recomputes them on each call. The cache copies writable
-arrays and views, so a camera can reuse those buffers after the call. To avoid
-the copy, return a `float64` array that owns its data, call
-`rays.setflags(write=False)` before returning it, and never modify the data
-through another view.
+### Caching rays
+
+`image_to_geo` can reuse its rays across frames without recomputing them, which
+is useful when the camera parameters and queried pixels are constant across
+consecutive calls. This feature is enabled if your camera object can be hashed
+by value.
+
+The cache makes a copy of writable arrays and views, so a camera can reuse its
+returned buffers after the call. To avoid the copy, return a `float64` array
+that owns its data, call `rays.setflags(write=False)` before returning it, and
+never modify the data through another view.
 
 ## Atmospheric refraction
 
@@ -293,7 +296,7 @@ straight line.
 
 | Name | Requires | Notes |
 |---|---|---|
-| `numba` | Numba | Multi-threaded. The code compiles on first use and goes into a disk cache. |
+| `numba` | Numba | Multi-threaded. The code compiles on first use and is cached on the disk. |
 | `cuda` | Numba CUDA MLIR, NVIDIA GPU | Each GPU thread traces rays using a private quadtree stack. Terrain arrays upload once per device. |
 | `python` | - | The same algorithm in pure Python. Use it when you have only a few rays, or as a reference. |
 | `auto` | varies | Batches of 20,000 or more rays use CUDA (if available). Other batches use CPU Numba, then CUDA, then Python. |
@@ -302,15 +305,11 @@ straight line.
 `PIX2GEO_DISABLE_NUMBA=1` or `PIX2GEO_DISABLE_CUDA=1` to hide a backend.
 
 If an explicitly selected backend fails to load, `BackendUnavailableError.__cause__`
-holds the original exception. Numba CUDA MLIR compiles the kernel when the backend loads,
-so a missing CUDA compiler surfaces then. Automatic selection skips unavailable
-backends.
+holds the original exception. Numba CUDA MLIR compiles the kernel when the
+backend loads, so a missing CUDA compiler will cause an error at that time.
+Automatic selection skips unavailable backends.
 
-All backends share [one kernel](src/pix2geo/backends/_kernel.py). On many GPUs,
-double precision is much slower than single precision. CUDA keeps geodetic
-calculations in float64 to preserve precision at Earth-scale distances. It uses
-float32 and int32 for the quadtree traversal, with coordinates relative to the
-segment.
+All backends share [one kernel](src/pix2geo/backends/_kernel.py).
 
 ### Sharing a geolocator across threads
 
@@ -333,7 +332,7 @@ Numba functions, you must manually serialize these calls or use TBB or OpenMP.
    iterations, then to grid coordinates. Within a segment, row and column vary
    linearly. A parabola approximates the change in height due to Earth's curvature.
 4. A quadtree stores the maximum elevation in each block. The search starts at
-   the finest level where the segment fits in at most 2 × 2 blocks. It visits
+   the finest level where the segment fits in at most 2x2 blocks. It visits
    blocks depth first, nearest first. A slab test clips the segment to each
    block's footprint. If that part stays above the maximum, the search skips
    the block and all its children.
@@ -383,9 +382,10 @@ overestimated the drop by about 25%, or 0.4 m for the camera at 500 km looking
 
 ## Performance
 
-The following run of `python benchmarks/bench_backends.py` used a 4,096 × 4,096
-DEM with 13 quadtree levels and a 1,920 × 1,080 image (2,073,600 rays).
-The machine had an AMD Ryzen 7 7700X and an NVIDIA RTX 5070 Ti.
+The following statistics are from a run of `python benchmarks/bench_backends.py`,
+using a 4,096 x 4,096 DEM with 13 quadtree levels and a 1,920 x 1,080 image
+(2,073,600 rays). The test hardware was an AMD Ryzen 7 7700X and an NVIDIA RTX
+5070 Ti.
 
 | View | numba | cuda | python |
 |---|---|---|---|
@@ -393,4 +393,3 @@ The machine had an AMD Ryzen 7 7700X and an NVIDIA RTX 5070 Ti.
 | oblique (pitch -20 degrees) | 0.72 s (2.9 M rays/s) | 0.14 s (14.8 M rays/s) | 4.4 k rays/s |
 
 These timings include camera processing and result transfers after warm-up.
-The Python column uses a sample of 2,000 rays.

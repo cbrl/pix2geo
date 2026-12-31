@@ -192,7 +192,7 @@ class CameraPose:
         """Set the rotation from optical axes into NED, ENU, or ECEF.
 
         Set ``frame`` to the destination frame. Supply ``rotation`` as a SciPy
-        ``Rotation``, a 3×3 matrix, or an ``(x, y, z, w)`` quaternion.
+        ``Rotation``, a 3x3 matrix, or an ``(x, y, z, w)`` quaternion.
         """
         rot = _as_rotation(rotation)
         frame = frame.upper()
